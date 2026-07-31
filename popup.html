@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+  <title>Paste to Calendar</title>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <h1>Paste to Calendar</h1>
+    </div>
+    <div class="bar-right">
+      <span class="zone-chip" id="zoneChip">--</span>
+      <button type="button" id="settingsBtn" class="icon-btn" title="Settings">Settings</button>
+    </div>
+  </header>
+
+  <section class="input-area">
+    <textarea id="input" spellcheck="false"
+      placeholder="Paste the email or schedule here.&#10;&#10;August 3: Engineering Related Majors&#10;August 4: Finance &amp; Business Operations&#10;&#10;The first session of the day will be at 12 pm ET/11 am CT. Evening sessions are at 8 pm ET."></textarea>
+    <div class="input-actions">
+      <button type="button" id="readBtn" class="primary">Read events</button>
+      <button type="button" id="clearBtn" class="quiet">Clear</button>
+      <label class="ai-toggle" id="aiToggleWrap" hidden>
+        <input type="checkbox" id="aiToggle"> Use Claude for messy text
+      </label>
+      <span class="status" id="status" role="status" aria-live="polite"></span>
+    </div>
+  </section>
+
+  <div id="notices"></div>
+
+  <main id="ledger" class="ledger"></main>
+
+  <footer class="bar footer" id="footer" hidden>
+    <div class="count">
+      <strong id="countText">0 events</strong>
+      <button type="button" id="toggleAll" class="link-btn">Select none</button>
+    </div>
+    <div class="footer-actions">
+      <button type="button" id="icsBtn" class="ghost">Download .ics</button>
+      <button type="button" id="linkBtn" class="ghost">Open in Google</button>
+      <button type="button" id="addBtn" class="primary">Add to Google Calendar</button>
+    </div>
+  </footer>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

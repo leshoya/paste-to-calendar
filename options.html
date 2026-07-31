@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Paste to Calendar settings</title>
+  <link rel="stylesheet" href="popup.css">
+  <style>
+    body { width: auto; max-width: 640px; max-height: none; margin: 0 auto; padding: 28px 22px 60px; background: var(--paper); }
+    .opt-group { background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 16px 18px; margin-bottom: 14px; }
+    .opt-group h2 { font-size: 11px; letter-spacing: 0.09em; text-transform: uppercase; color: var(--mute); margin: 0 0 12px; font-family: var(--mono); font-weight: 600; }
+    .opt { display: grid; grid-template-columns: 170px 1fr; gap: 12px; align-items: center; margin-bottom: 12px; }
+    .opt:last-child { margin-bottom: 0; }
+    .opt > span { font-size: 12.5px; font-weight: 550; }
+    .opt select, .opt input { font-family: var(--mono); font-size: 12px; padding: 6px 8px; border: 1px solid var(--rule); border-radius: 5px; background: var(--panel); color: var(--ink); width: 100%; }
+    .hint { grid-column: 2; margin: -6px 0 0; font-size: 11px; line-height: 1.5; color: var(--mute); }
+    .hint a { color: var(--accent); }
+    .actions { display: flex; align-items: center; gap: 10px; }
+    h1.page { font-size: 17px; margin: 0 0 4px; }
+    p.lede { font-size: 12.5px; color: var(--mute); margin: 0 0 22px; line-height: 1.55; }
+  </style>
+</head>
+<body>
+  <h1 class="page">Paste to Calendar settings</h1>
+  <p class="lede">Everything here stays on this computer.</p>
+
+  <div class="opt-group">
+    <h2>Your time</h2>
+    <div class="opt">
+      <span>Show times in</span>
+      <select id="targetZone"></select>
+    </div>
+    <p class="hint">Every event is converted into this zone before it reaches your calendar.</p>
+    <div class="opt">
+      <span>When no zone is written</span>
+      <select id="sourceZone"></select>
+    </div>
+    <p class="hint">Used for text like "3 pm" with no ET or PT after it.</p>
+    <div class="opt">
+      <span>Default length</span>
+      <input type="number" id="defaultMinutes" min="5" max="1440" step="5">
+    </div>
+    <p class="hint">Minutes, for events written with a start time but no end time.</p>
+  </div>
+
+  <div class="opt-group">
+    <h2>Google Calendar</h2>
+    <div class="opt">
+      <span>Add events to</span>
+      <select id="calendarId"><option value="primary">Primary calendar</option></select>
+    </div>
+    <div class="opt">
+      <span></span>
+      <div class="actions">
+        <button type="button" id="loadCalendars" class="ghost">Connect and load my calendars</button>
+        <button type="button" id="signOut" class="quiet">Sign out</button>
+      </div>
+    </div>
+    <p class="hint" id="calStatus">Not connected yet. You can skip this entirely and use Download .ics instead.</p>
+  </div>
+
+  <div class="opt-group">
+    <h2>Claude, for messy text</h2>
+    <div class="opt">
+      <span>Anthropic API key</span>
+      <input type="password" id="anthropicKey" placeholder="sk-ant-..." autocomplete="off">
+    </div>
+    <p class="hint">Optional. The built-in reader handles dated lists on its own. Add a key only if you paste text it cannot follow, then tick "Use Claude for messy text" in the popup. Keys are stored locally and sent only to api.anthropic.com. Get one at <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noreferrer">console.anthropic.com</a>.</p>
+    <div class="opt">
+      <span>Model</span>
+      <input type="text" id="model" placeholder="claude-sonnet-5">
+    </div>
+    <p class="hint">Current model names are listed at <a href="https://docs.claude.com/en/docs/about-claude/models/overview" target="_blank" rel="noreferrer">docs.claude.com</a>.</p>
+  </div>
+
+  <div class="actions">
+    <button type="button" id="save" class="primary">Save settings</button>
+    <span class="status" id="status" role="status" aria-live="polite"></span>
+  </div>
+
+  <script type="module" src="options.js"></script>
+</body>
+</html>
