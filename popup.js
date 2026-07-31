@@ -459,22 +459,77 @@ async function addToCalendar() {
     addNotice(res.error, 'result-bad');
     return;
   }
-  showResults(res.results);
+  showResults(res);
 }
 
-function showResults(results) {
+function showResults(payload) {
+  const results = (payload && payload.results) || [];
+  const orphans = (payload && payload.orphans) || [];
+  const calendarId = (payload && payload.calendarId) || settings.calendarId || 'primary';
+
   const added = results.filter(r => r.status === 'added').length;
-  const updated = results.filter(r => r.status === 'updated' || r.status === 'exists').length;
+  const updated = results.filter(r => r.status === 'updated' || r.status === 'exists');
+  const moved = updated.filter(r => r.moved).length;
   const failed = results.filter(r => r.status === 'failed');
 
-  if (added || updated) {
+  if (added || updated.length) {
     const parts = [];
     if (added) parts.push(`${added} added`);
-    if (updated) parts.push(`${updated} already there, refreshed`);
+    if (updated.length) {
+      parts.push(moved
+        ? `${updated.length} updated, ${moved} moved to a new date`
+        : `${updated.length} already there, updated in place`);
+    }
     addNotice(`${parts.join(' \u00b7 ')}. Open Google Calendar to see them.`, 'result-ok');
   }
   if (failed.length) {
     addNotice(`${failed.length} could not be added. ${failed[0].error}`, 'result-bad');
   }
+  for (const orphan of orphans) addOrphanNotice(orphan, calendarId);
   setStatus('');
+}
+
+/** A date as it reads on the calendar, for an event we didn't parse ourselves. */
+function orphanLabel(orphan) {
+  const when = orphan.when || '';
+  const date = when ? new Date(when) : null;
+  if (!date || Number.isNaN(date.getTime())) return orphan.title;
+  const shape = when.length === 10
+    ? { timeZone: 'UTC', month: 'short', day: 'numeric' }
+    : { timeZone: settings.targetZone, month: 'short', day: 'numeric' };
+  return `${new Intl.DateTimeFormat('en-US', shape).format(date)} \u00b7 ${orphan.title}`;
+}
+
+/** Something we added before that this text no longer lists. Never auto-deleted. */
+function addOrphanNotice(orphan, calendarId) {
+  const div = document.createElement('div');
+  div.className = 'notice';
+
+  const text = document.createElement('span');
+  text.textContent = `Added earlier, not in this text: ${orphanLabel(orphan)}.`;
+  div.appendChild(text);
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'link-btn';
+  btn.textContent = 'Remove from calendar';
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    btn.textContent = 'Removing\u2026';
+    const res = await chrome.runtime.sendMessage({
+      type: 'removeEvents',
+      payload: { ids: [orphan.id], calendarId }
+    });
+    if (res && res.ok && res.removed.length) {
+      text.textContent = `Removed ${orphanLabel(orphan)} from your calendar.`;
+      btn.remove();
+    } else {
+      btn.disabled = false;
+      btn.textContent = 'Remove from calendar';
+      text.textContent = `Could not remove ${orphanLabel(orphan)}. ${res && res.failed && res.failed[0] ? res.failed[0].error : ''}`.trim();
+    }
+  });
+  div.appendChild(btn);
+
+  el('notices').appendChild(div);
 }

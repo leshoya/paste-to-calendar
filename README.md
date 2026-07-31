@@ -73,7 +73,21 @@ While the project's publishing status is **Testing**, a test user's authorizatio
 
 None of this setup is needed for **Download .ics**.
 
-Adding the same text twice updates the existing events rather than duplicating them — each event's ID is derived from its title and start time.
+## Updating events you've already added
+
+Paste the corrected email and press **Add to Google Calendar** again. Every event this extension creates carries a hidden tag, so it finds the ones it made earlier and edits those in place instead of leaving a second copy behind.
+
+That covers the usual corrections:
+
+- **The Zoom link arrives later** — re-paste the email now that it has the link. The events already on your calendar pick up the link, location and details.
+- **A session moves to another date or time** — the existing event moves. It isn't duplicated, even though the date it was filed under has changed.
+- **The room or location changes** — same thing.
+
+Matching is by event title. Several dates sharing one title is fine — the four "Engineering Related Majors" sessions in a week don't get confused with each other, because same-date matches are settled first and any leftovers are paired up in date order. A title that has *changed*, though, reads as a different event and gets added fresh.
+
+A session that vanishes from the pasted text is **never deleted for you**. It's reported instead — *"Added earlier, not in this text: Aug 4 · Finance & Business Operations"* — with a **Remove from calendar** button beside it. Nothing is deleted unless you click that. Events outside the span of dates your text covers are left alone entirely.
+
+Updating only applies to **Add to Google Calendar**. **Download .ics** always writes a fresh file.
 
 ## What the reader understands
 
