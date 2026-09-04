@@ -14,20 +14,38 @@ const DOW_RE = '(?:mon|tues?|weds?|thur?s?|fri|sat|sun)(?:day)?\\.?,?\\s+';
 const DAYNUM = '\\d{1,2}(?!\\d)(?:st|nd|rd|th)?';
 const DAYLIST = `${DAYNUM}(?:\\s*(?:-|\u2013|\u2014|&|,|and|to|through)\\s*${DAYNUM})*`;
 const SEP = '[:\\-\u2013\u2014|\u2022]';
+// The date and its title are usually parted by a separator, but plenty of
+// emails just run them together: "August 3 at 3:00 pm", "Aug 12, 2026 3 PM".
+const STRICT = `\\s*${SEP}\\s*`;
+const GAP = `(?:\\s*${SEP}\\s*|\\s*,?\\s+(?:at\\s+|@\\s*)?)`;
+const BULLET = '(?:[-*\u2022\u00b7>]+\\s*)?';
 
-const DATE_LINE_NAMED = new RegExp(
-  `^\\s*(?:[-*\u2022\u00b7>]+\\s*)?(?:${DOW_RE})?(${MONTH_RE})\\.?\\s+(${DAYLIST})(?:\\s*,?\\s*(\\d{4}))?\\s*${SEP}\\s*(.+)$`,
-  'i'
-);
-const DATE_LINE_NUMERIC = new RegExp(
-  `^\\s*(?:[-*\u2022\u00b7>]+\\s*)?(?:${DOW_RE})?(\\d{1,2})/(\\d{1,2})(?:/(\\d{2,4}))?\\s*${SEP}\\s*(.+)$`,
-  'i'
-);
+const named = join => new RegExp(
+  `^\\s*${BULLET}(?:${DOW_RE})?(${MONTH_RE})\\.?\\s+(${DAYLIST})(?:\\s*,?\\s*(\\d{4}))?${join}(.+)$`, 'i');
+const numeric = join => new RegExp(
+  `^\\s*${BULLET}(?:${DOW_RE})?(\\d{1,2})/(\\d{1,2})(?:/(\\d{2,4}))?${join}(.+)$`, 'i');
+// 2026-08-03 is unambiguous: always year, month, day.
+const iso = join => new RegExp(
+  `^\\s*${BULLET}(?:${DOW_RE})?(\\d{4})-(\\d{1,2})-(\\d{1,2})${join}(.+)$`, 'i');
+// 03.08.2026 is day-first by the convention of everywhere that writes it.
+const dotted = join => new RegExp(
+  `^\\s*${BULLET}(?:${DOW_RE})?(\\d{1,2})\\.(\\d{1,2})\\.(\\d{2,4})${join}(.+)$`, 'i');
+
+const DATE_LINE_NAMED = named(STRICT);
+const DATE_LINE_NUMERIC = numeric(STRICT);
+const DATE_LINE_ISO = iso(STRICT);
+const DATE_LINE_DOTTED = dotted(STRICT);
+const DATE_LINE_NAMED_LOOSE = named(GAP);
+const DATE_LINE_NUMERIC_LOOSE = numeric(GAP);
+const DATE_LINE_ISO_LOOSE = iso(GAP);
+const DATE_LINE_DOTTED_LOOSE = dotted(GAP);
 
 // Anything that looks like a written date, so the time scanner never sees it.
 const DATE_MASK_RES = [
   new RegExp(`${MONTH_RE}\\.?\\s+${DAYLIST}(?:\\s*,?\\s*\\d{4})?`, 'gi'),
   /\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b/g,
+  /\b\d{4}-\d{1,2}-\d{1,2}\b/g,
+  /\b\d{1,2}\.\d{1,2}\.\d{2,4}\b/g,
   /\b(?:19|20)\d{2}\b/g
 ];
 
@@ -65,7 +83,10 @@ function normalizeText(raw) {
     .replace(/\r\n?/g, '\n')
     .replace(/\u00a0/g, ' ')
     .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[\u201c\u201d]/g, '"');
+    .replace(/[\u201c\u201d]/g, '"')
+    // "3.30pm" and "3h30pm" are clock times. Only rewrite them when a meridiem
+    // follows, so version numbers and decimals are left alone.
+    .replace(/(\d{1,2})[.h](\d{2})(\s*(?:a\.?m\.?|p\.?m\.?))/gi, '$1:$2$3');
 }
 
 // ---------------------------------------------------------------- time tokens
@@ -102,6 +123,13 @@ function applyMeridiem(hour, meridiem) {
   if (!meridiem) return hour;
   if (meridiem === 'a') return hour === 12 ? 0 : hour;
   return hour === 12 ? 12 : hour + 12;
+}
+
+/** A bare hour, read as working hours: 9 -> 09:00, 3 -> 15:00, 12 -> 12:00. */
+function guessHour(hour) {
+  if (hour >= 13) return hour;
+  if (hour >= 7) return hour;
+  return hour + 12;
 }
 
 /** Collapse tokens into spans, resolving `12-1 pm` ranges. */
@@ -146,6 +174,18 @@ function buildSpans(sentence) {
       if (next && !used.has(i + 1) &&
           RANGE_GAP_RE.test(masked.slice(tok.end, next.start))) {
         let endHour = applyMeridiem(next.hour, next.meridiem || tok.meridiem);
+        // "7:00 to 8:30 pm" is an evening, not 7 AM to 8:30 PM: a start with no
+        // am/pm of its own takes the end's, unless that would overshoot it.
+        if (!tok.meridiem && next.meridiem) {
+          const inherited = applyMeridiem(tok.hour, next.meridiem);
+          if (inherited <= endHour) {
+            span.startHour = inherited;
+          } else if (next.meridiem === 'p') {
+            // "11:00 to 1:30 pm" crosses noon, so the start is the AM reading.
+            const asAm = applyMeridiem(tok.hour, 'a');
+            if (asAm <= endHour) span.startHour = asAm;
+          }
+        }
         if (endHour < span.startHour && !next.meridiem) endHour += 12;
         span.endHour = endHour;
         span.endMinute = next.minute;
@@ -156,6 +196,45 @@ function buildSpans(sentence) {
     }
     used.add(i);
     spans.push(span);
+  }
+
+  // Nothing trustworthy anywhere, so "Standup at 9" and "Studio 3-5" would fall
+  // through to all-day. Let one weak token start a span when the wording asks
+  // for it -- either a cue word ahead of it, or a bare range around it.
+  if (!spans.length) {
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (used.has(i) || tok.strong || tok.hour < 1 || tok.hour > 23) continue;
+      const next = tokens[i + 1];
+      const isRange = Boolean(next && !next.strong && next.hour >= 1 && next.hour <= 23 &&
+        RANGE_GAP_RE.test(masked.slice(tok.end, next.start)));
+      const cued = /(?:\b(?:at|from|starts?|starting|begins?|beginning)\s+|@\s*)$/i
+        .test(masked.slice(Math.max(0, tok.start - 14), tok.start));
+      if (!cued && !isRange) continue;
+
+      const span = {
+        startHour: guessHour(tok.hour),
+        startMinute: tok.minute,
+        endHour: null,
+        endMinute: null,
+        zone: tok.zone,
+        textStart: tok.start,
+        textEnd: tok.end,
+        hadMeridiem: false,
+        guessed: true
+      };
+      if (isRange) {
+        let endHour = guessHour(next.hour);
+        if (endHour <= span.startHour) endHour = Math.min(endHour + 12, 23);
+        span.endHour = endHour;
+        span.endMinute = next.minute;
+        span.textEnd = next.end;
+        used.add(i + 1);
+      }
+      used.add(i);
+      spans.push(span);
+      break;
+    }
   }
   return { spans, masked, tokens };
 }
@@ -179,11 +258,17 @@ function collapseZoneChains(spans, masked, targetZone) {
     if (chain.length === 1) {
       out.push(chain[0]);
     } else {
-      out.push(
+      const picked =
         chain.find(s => s.zone === targetZone) ||
         chain.find(s => s.zone) ||
-        chain[0]
-      );
+        chain[0];
+      // The whole chain has to come out of the title, not just the one we kept,
+      // or the alternatives stay glued on: "All hands /11 am CT/9 am PT".
+      out.push({
+        ...picked,
+        textStart: Math.min(...chain.map(s => s.textStart)),
+        textEnd: Math.max(...chain.map(s => s.textEnd))
+      });
     }
     i = j;
   }
@@ -269,6 +354,76 @@ function stripSpansFromTitle(title, spans) {
   );
 }
 
+/** True when a fragment carries a real clock time: am/pm, ":mm", or a zone. */
+function hasStrongTime(str) {
+  return tokenizeTimes(str).tokens.some(t => t.strong);
+}
+
+/**
+ * Read one line as a date plus a title, whatever shape the date is written in.
+ * Separated forms win. A line that only runs the two together is accepted just
+ * when the title actually holds a time, which is what keeps prose like
+ * "We spent August 3 weeks on this" from becoming an event.
+ */
+function matchDateLine(line) {
+  const build = (monthIndex, days, explicitYear, title, ambiguous) => {
+    if (monthIndex === null || monthIndex === undefined) return null;
+    if (!days || !days.length) return null;
+    return { monthIndex, days, explicitYear, title, ambiguous: Boolean(ambiguous) };
+  };
+
+  const fromNamed = m => build(
+    MONTHS[m[1].toLowerCase().replace(/\.$/, '')],
+    expandDays(m[2]),
+    m[3] ? parseInt(m[3], 10) : null,
+    m[4]
+  );
+  const fromNumeric = m => {
+    const a = parseInt(m[1], 10);
+    const b = parseInt(m[2], 10);
+    const year = m[3] ? parseInt(m[3], 10) : null;
+    // 13/8 can only be day/month. When either reading works, keep US
+    // month-first and flag it, since the source might not be US.
+    if (a > 12 && a <= 31 && b >= 1 && b <= 12) return build(b - 1, [a], year, m[4]);
+    if (a >= 1 && a <= 12 && b >= 1 && b <= 31) return build(a - 1, [b], year, m[4], b <= 12);
+    return null;
+  };
+  const fromIso = m => build(
+    parseInt(m[2], 10) - 1, [parseInt(m[3], 10)], parseInt(m[1], 10), m[4]
+  );
+  const fromDotted = m => {
+    const day = parseInt(m[1], 10);
+    const month = parseInt(m[2], 10);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    return build(month - 1, [day], parseInt(m[3], 10), m[4]);
+  };
+
+  const shapes = [
+    [DATE_LINE_ISO, fromIso],
+    [DATE_LINE_DOTTED, fromDotted],
+    [DATE_LINE_NAMED, fromNamed],
+    [DATE_LINE_NUMERIC, fromNumeric]
+  ];
+  for (const [re, make] of shapes) {
+    const m = line.match(re);
+    const hit = m && make(m);
+    if (hit) return hit;
+  }
+
+  const loose = [
+    [DATE_LINE_ISO_LOOSE, fromIso],
+    [DATE_LINE_DOTTED_LOOSE, fromDotted],
+    [DATE_LINE_NAMED_LOOSE, fromNamed],
+    [DATE_LINE_NUMERIC_LOOSE, fromNumeric]
+  ];
+  for (const [re, make] of loose) {
+    const m = line.match(re);
+    const hit = m && make(m);
+    if (hit && hasStrongTime(hit.title)) return hit;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------- main
 
 /**
@@ -289,6 +444,7 @@ export function parseSchedule(rawText, opts = {}) {
   const entries = [];
   const contextLines = [];
   let locationHint = '';
+  let ambiguousNumeric = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -297,34 +453,14 @@ export function parseSchedule(rawText, opts = {}) {
     const loc = trimmed.match(LOCATION_LINE_RE);
     if (loc && !locationHint) locationHint = clean(loc[1]);
 
-    let monthIndex = null;
-    let days = null;
-    let explicitYear = null;
-    let title = null;
-
-    const named = trimmed.match(DATE_LINE_NAMED);
-    const numeric = named ? null : trimmed.match(DATE_LINE_NUMERIC);
-
-    if (named) {
-      monthIndex = MONTHS[named[1].toLowerCase().replace(/\.$/, '')];
-      days = expandDays(named[2]);
-      explicitYear = named[3] ? parseInt(named[3], 10) : null;
-      title = named[4];
-    } else if (numeric) {
-      const a = parseInt(numeric[1], 10);
-      const b = parseInt(numeric[2], 10);
-      if (a >= 1 && a <= 12 && b >= 1 && b <= 31) {
-        monthIndex = a - 1;
-        days = [b];
-        explicitYear = numeric[3] ? parseInt(numeric[3], 10) : null;
-        title = numeric[4];
-      }
-    }
-
-    if (monthIndex === null || !days || !days.length) {
+    const hit = matchDateLine(trimmed);
+    if (!hit) {
       contextLines.push(trimmed);
       continue;
     }
+
+    const { monthIndex, days, explicitYear, title } = hit;
+    if (hit.ambiguous) ambiguousNumeric = true;
 
     const { spans, masked } = buildSpans(title);
     const inline = collapseZoneChains(spans, masked, targetZone);
@@ -414,6 +550,14 @@ export function parseSchedule(rawText, opts = {}) {
   }
   if (!docYear && entries.some(e => !e.explicitYear)) {
     warnings.push(`No year in the text \u2014 assumed ${events[0] ? events[0].year : today.getFullYear()}. Check the dates.`);
+  }
+  const guessed = entries.some(e => e.inlineSpans.some(s => s.guessed)) ||
+    globalSessions.some(s => s.guessed);
+  if (guessed) {
+    warnings.push('Some times had no am/pm, so they were read as working hours — "3" became 3 PM. Check them.');
+  }
+  if (ambiguousNumeric) {
+    warnings.push('Dates like 3/4 were read US-style, month first. Check them if the source is not US.');
   }
   const stale = events.find(e => e.start && new Date(e.start) < new Date(today.getTime() - 60 * 86400000));
   if (stale) warnings.push('Some dates land more than two months in the past. Check the year.');
