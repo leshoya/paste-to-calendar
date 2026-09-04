@@ -10,42 +10,82 @@ const MONTHS = {
 };
 
 const MONTH_RE = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
-const DOW_RE = '(?:mon|tues?|weds?|thur?s?|fri|sat|sun)(?:day)?\\.?,?\\s+';
+// Written out in full as often as abbreviated: Wednesday and Saturday are not
+// their own prefixes plus "day", so each name needs spelling out here.
+const DOW_BARE = '(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:s|nes(?:day)?)?|thu(?:r|rs(?:day)?)?|fri(?:day)?|sat(?:ur(?:day)?)?|sun(?:day)?)';
+const DOW_RE = `${DOW_BARE}\\.?,?\\s+`;
 const DAYNUM = '\\d{1,2}(?!\\d)(?:st|nd|rd|th)?';
 const DAYLIST = `${DAYNUM}(?:\\s*(?:-|\u2013|\u2014|&|,|and|to|through)\\s*${DAYNUM})*`;
-const SEP = '[:\\-\u2013\u2014|\u2022]';
+const SEP = '[:\\-\u2013\u2014|\u2022\u00b7\u22c5]';
+const RANGE_JOIN = '\\s*(?:-|\u2013|\u2014|to|through|thru|until)\\s*';
+// "August 3 weeks from now" counts weeks, it does not name the third of August.
+const NOT_A_COUNT = '(?!\\s*(?:weeks?|days?|months?|years?|hours?|hrs?|minutes?|mins?|people|persons?|guests?|items?|times?|percent)\\b)';
 // The date and its title are usually parted by a separator, but plenty of
 // emails just run them together: "August 3 at 3:00 pm", "Aug 12, 2026 3 PM".
 const STRICT = `\\s*${SEP}\\s*`;
 const GAP = `(?:\\s*${SEP}\\s*|\\s*,?\\s+(?:at\\s+|@\\s*)?)`;
-const BULLET = '(?:[-*\u2022\u00b7>]+\\s*)?';
+// Bullets, list numbers, and the field labels invites put in front of a date.
+const LEAD = '(?:[-*\u2022\u00b7>]+\\s*)?(?:\\[\\s*[x ]?\\s*\\]\\s*)?(?:\\d{1,2}[.)]\\s+)?' +
+  '(?:\\b(?:when|date|dates|day|time|starts?|on|due(?:\\s+date)?|deadline)\\b\\s*[:\\-\u2013\u2014]\\s*)?';
 
-const named = join => new RegExp(
-  `^\\s*${BULLET}(?:${DOW_RE})?(${MONTH_RE})\\.?\\s+(${DAYLIST})(?:\\s*,?\\s*(\\d{4}))?${join}(.+)$`, 'i');
-const numeric = join => new RegExp(
-  `^\\s*${BULLET}(?:${DOW_RE})?(\\d{1,2})/(\\d{1,2})(?:/(\\d{2,4}))?${join}(.+)$`, 'i');
+// How the date is parted from its title. TAIL_NONE is the line that is only a
+// date -- "October 5" under a heading -- and captures an empty title.
+const TAIL_STRICT = `${STRICT}(.+)$`;
+const TAIL_GAP = `${GAP}(.+)$`;
+const TAIL_NONE = '\\s*()$';
+// An ISO date may be joined to its time by a bare "T".
+const TAIL_ISO_STRICT = `(?:T(?=\\d)|${STRICT})(.+)$`;
+const TAIL_ISO_GAP = `(?:T(?=\\d)|${GAP})(.+)$`;
+
+const named = tail => new RegExp(
+  `^\\s*${LEAD}(?:${DOW_RE})?(${MONTH_RE})\\.?\\s+(${DAYLIST})${NOT_A_COUNT}(?:\\s*,?\\s*(\\d{4}))?${tail}`, 'i');
+// "8 October 2026" -- the same date the way most of the world writes it.
+const dayFirst = tail => new RegExp(
+  `^\\s*${LEAD}(?:${DOW_RE})?(${DAYNUM})\\s+(${MONTH_RE})\\.?(?:\\s*,?\\s*(\\d{4}))?${tail}`, 'i');
+const numeric = tail => new RegExp(
+  `^\\s*${LEAD}(?:${DOW_RE})?(\\d{1,2})/(\\d{1,2})(?:/(\\d{2,4}))?${tail}`, 'i');
 // 2026-08-03 is unambiguous: always year, month, day.
-const iso = join => new RegExp(
-  `^\\s*${BULLET}(?:${DOW_RE})?(\\d{4})-(\\d{1,2})-(\\d{1,2})${join}(.+)$`, 'i');
+const iso = tail => new RegExp(
+  `^\\s*${LEAD}(?:${DOW_RE})?(\\d{4})-(\\d{1,2})-(\\d{1,2})${tail}`, 'i');
 // 03.08.2026 is day-first by the convention of everywhere that writes it.
-const dotted = join => new RegExp(
-  `^\\s*${BULLET}(?:${DOW_RE})?(\\d{1,2})\\.(\\d{1,2})\\.(\\d{2,4})${join}(.+)$`, 'i');
+const dotted = tail => new RegExp(
+  `^\\s*${LEAD}(?:${DOW_RE})?(\\d{1,2})\\.(\\d{1,2})\\.(\\d{2,4})${tail}`, 'i');
+// "Oct 30 - Nov 2", a range that walks off the end of its month.
+const spanned = tail => new RegExp(
+  `^\\s*${LEAD}(?:${DOW_RE})?(${MONTH_RE})\\.?\\s+(${DAYNUM})${RANGE_JOIN}(?:${DOW_RE})?(${MONTH_RE})\\.?\\s+(${DAYNUM})(?:\\s*,?\\s*(\\d{4}))?${tail}`, 'i');
+// "dinner fri oct 9 7pm" -- the date sits in the middle, title either side of
+// it. Only ever accepted when what is left holds a real time.
+const DATE_LINE_TRAILING = new RegExp(
+  `^\\s*${LEAD}(.{0,70}?\\S)\\s+(?:${DOW_RE})?(${MONTH_RE})\\.?\\s+(${DAYLIST})${NOT_A_COUNT}(?:\\s*,?\\s*(\\d{4}))?\\s*(.*)$`, 'i');
 
-const DATE_LINE_NAMED = named(STRICT);
-const DATE_LINE_NUMERIC = numeric(STRICT);
-const DATE_LINE_ISO = iso(STRICT);
-const DATE_LINE_DOTTED = dotted(STRICT);
-const DATE_LINE_NAMED_LOOSE = named(GAP);
-const DATE_LINE_NUMERIC_LOOSE = numeric(GAP);
-const DATE_LINE_ISO_LOOSE = iso(GAP);
-const DATE_LINE_DOTTED_LOOSE = dotted(GAP);
+const DATE_LINE_SPANNED = spanned(TAIL_STRICT);
+const DATE_LINE_NAMED = named(TAIL_STRICT);
+const DATE_LINE_DAY_FIRST = dayFirst(TAIL_STRICT);
+const DATE_LINE_NUMERIC = numeric(TAIL_STRICT);
+const DATE_LINE_ISO = iso(TAIL_ISO_STRICT);
+const DATE_LINE_DOTTED = dotted(TAIL_STRICT);
+const DATE_LINE_SPANNED_LOOSE = spanned(TAIL_GAP);
+const DATE_LINE_NAMED_LOOSE = named(TAIL_GAP);
+const DATE_LINE_DAY_FIRST_LOOSE = dayFirst(TAIL_GAP);
+const DATE_LINE_NUMERIC_LOOSE = numeric(TAIL_GAP);
+const DATE_LINE_ISO_LOOSE = iso(TAIL_ISO_GAP);
+const DATE_LINE_DOTTED_LOOSE = dotted(TAIL_GAP);
+// A month name or an ISO date is date enough to stand alone on its line; a
+// bare "9/11" is not, so the slashed and dotted shapes keep needing a title.
+const DATE_ONLY_SPANNED = spanned(TAIL_NONE);
+const DATE_ONLY_NAMED = named(TAIL_NONE);
+const DATE_ONLY_DAY_FIRST = dayFirst(TAIL_NONE);
+const DATE_ONLY_ISO = iso(TAIL_NONE);
 
 // Anything that looks like a written date, so the time scanner never sees it.
 const DATE_MASK_RES = [
   new RegExp(`${MONTH_RE}\\.?\\s+${DAYLIST}(?:\\s*,?\\s*\\d{4})?`, 'gi'),
+  new RegExp(`\\b${DAYNUM}\\s+${MONTH_RE}\\.?(?:\\s*,?\\s*\\d{4})?`, 'gi'),
   /\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b/g,
   /\b\d{4}-\d{1,2}-\d{1,2}\b/g,
   /\b\d{1,2}\.\d{1,2}\.\d{2,4}\b/g,
+  // "(UTC-05:00)" is a label on the zone, not a time anyone is meeting at.
+  /\(?\b(?:UTC|GMT)\s*[+-]\s*\d{1,2}(?::\d{2})?\)?/gi,
   /\b(?:19|20)\d{2}\b/g
 ];
 
@@ -54,12 +94,20 @@ const TIME_TOKEN_RE = new RegExp(
   'gi'
 );
 
+// "Oct 2 (Fri): Lunch" -- the bracketed weekday restates the date, it is no title.
+const PAREN_DOW_RE = new RegExp(`^\\s*\\(\\s*${DOW_BARE}\\.?\\s*\\)\\s*${SEP}?\\s*`, 'i');
+
 const RANGE_GAP_RE = /^\s*(?:-|\u2013|\u2014|to|until|till|through|thru)\s*$/i;
 const CHAIN_GAP_RE = /^\s*[/|]\s*$/;
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"')\]]+/gi;
 const MEETING_HOSTS = /(zoom\.us|zoomgov\.com|teams\.microsoft|teams\.live|meet\.google|webex\.com|gotomeeting|bluejeans|whereby\.com|chime\.aws|hopin\.com|handshake\.com|brazenconnect|vfairs)/i;
 const LOCATION_LINE_RE = /^\s*(?:location|where|venue|room|address|building)\s*[:\-\u2013]\s*(.+)$/i;
+// What an invite leaves behind once the clock times come out: "(UTC-05:00)
+// Eastern Time" strips down to "Time", which is no name for an event.
+const NOISE_TITLE_RE = /^(?:standard|daylight|summer|prevailing|local)?\s*time$/i;
+// "Subject: Sprint review" is a heading with a label on it.
+const HEADING_LABEL_RE = /^\s*(?:subject|title|event|topic|re|fwd)\s*[:\-–—]\s*/i;
 const SESSION_LABEL_RE = /\b(first|second|third|fourth|morning|afternoon|evening|night|early|late|final|last|lunch|kickoff|opening|closing)\s+sessions?\b/i;
 const SESSION_NUM_RE = /\bsessions?\s*#?\s*(\d)\b/i;
 
@@ -345,10 +393,15 @@ function stripSpansFromTitle(title, spans) {
   if ((out.match(/\(/g) || []).length !== (out.match(/\)/g) || []).length) {
     out = out.replace(/[()]/g, ' ');
   }
+  // Removing the times can stand two joining words next to each other:
+  // "Office hours at 9 am and 2 pm" leaves "Office hours at   and".
+  for (let i = 0; i < 2; i++) {
+    out = out.replace(/\s+\b(?:at|from|and|to|until|till|@)\b(?=\s*(?:\b(?:at|from|and|to|until|till)\b|[,;|\-\u2013\u2014@]|$))/gi, '');
+  }
   return clean(
     out
       .replace(/\s*[,;|\-\u2013\u2014]\s*$/g, '')
-      .replace(/^\s*[,;|\-\u2013\u2014@]\s*/g, '')
+      .replace(/^\s*[:,;|\-\u2013\u2014@\u00b7\u22c5]\s*/g, '')
       .replace(/\b(?:at|from|starting|beginning)\s*$/i, '')
       .replace(/\s*[,;|\-\u2013\u2014]\s*$/g, '')
   );
@@ -365,19 +418,65 @@ function hasStrongTime(str) {
  * when the title actually holds a time, which is what keeps prose like
  * "We spent August 3 weeks on this" from becoming an event.
  */
-function matchDateLine(line) {
+function matchDateLine(line, today) {
+  // A weekday in brackets after the date is a restatement, not a title.
+  const trimTitle = t => t.replace(PAREN_DOW_RE, '');
+
   const build = (monthIndex, days, explicitYear, title, ambiguous) => {
     if (monthIndex === null || monthIndex === undefined) return null;
     if (!days || !days.length) return null;
-    return { monthIndex, days, explicitYear, title, ambiguous: Boolean(ambiguous) };
+    return {
+      dates: days.map(day => ({ monthIndex, day })),
+      explicitYear,
+      title: trimTitle(title),
+      ambiguous: Boolean(ambiguous)
+    };
   };
 
+  const monthOf = word => MONTHS[word.toLowerCase().replace(/\.$/, '')];
+  const dayOf = word => parseInt(word, 10);
+
   const fromNamed = m => build(
-    MONTHS[m[1].toLowerCase().replace(/\.$/, '')],
+    monthOf(m[1]),
     expandDays(m[2]),
     m[3] ? parseInt(m[3], 10) : null,
     m[4]
   );
+  // "dinner fri oct 9 7pm": whatever sits either side of the date is the title.
+  const fromTrailing = m => build(
+    monthOf(m[2]),
+    expandDays(m[3]),
+    m[4] ? parseInt(m[4], 10) : null,
+    `${m[1]} ${m[5] || ''}`
+  );
+  const fromDayFirst = m => build(
+    monthOf(m[2]),
+    expandDays(m[1]),
+    m[3] ? parseInt(m[3], 10) : null,
+    m[4]
+  );
+  // "Oct 30 - Nov 2": walk the calendar from one end to the other.
+  const fromSpanned = m => {
+    const from = { monthIndex: monthOf(m[1]), day: dayOf(m[2]) };
+    const to = { monthIndex: monthOf(m[3]), day: dayOf(m[4]) };
+    const explicitYear = m[5] ? parseInt(m[5], 10) : null;
+    if (from.monthIndex === undefined || to.monthIndex === undefined) return null;
+    if (!from.day || !to.day) return null;
+
+    const year = explicitYear || today.getFullYear();
+    const cursor = new Date(Date.UTC(year, from.monthIndex, from.day));
+    const dates = [];
+    for (let guard = 0; guard < 62; guard++) {
+      const monthIndex = cursor.getUTCMonth();
+      const day = cursor.getUTCDate();
+      dates.push({ monthIndex, day });
+      if (monthIndex === to.monthIndex && day === to.day) {
+        return { dates, explicitYear, title: trimTitle(m[6]), ambiguous: false };
+      }
+      cursor.setUTCDate(day + 1);
+    }
+    return null;
+  };
   const fromNumeric = m => {
     const a = parseInt(m[1], 10);
     const b = parseInt(m[2], 10);
@@ -388,9 +487,12 @@ function matchDateLine(line) {
     if (a >= 1 && a <= 12 && b >= 1 && b <= 31) return build(a - 1, [b], year, m[4], b <= 12);
     return null;
   };
-  const fromIso = m => build(
-    parseInt(m[2], 10) - 1, [parseInt(m[3], 10)], parseInt(m[1], 10), m[4]
-  );
+  const fromIso = m => {
+    const month = parseInt(m[2], 10);
+    const day = parseInt(m[3], 10);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    return build(month - 1, [day], parseInt(m[1], 10), m[4]);
+  };
   const fromDotted = m => {
     const day = parseInt(m[1], 10);
     const month = parseInt(m[2], 10);
@@ -401,7 +503,9 @@ function matchDateLine(line) {
   const shapes = [
     [DATE_LINE_ISO, fromIso],
     [DATE_LINE_DOTTED, fromDotted],
+    [DATE_LINE_SPANNED, fromSpanned],
     [DATE_LINE_NAMED, fromNamed],
+    [DATE_LINE_DAY_FIRST, fromDayFirst],
     [DATE_LINE_NUMERIC, fromNumeric]
   ];
   for (const [re, make] of shapes) {
@@ -413,13 +517,37 @@ function matchDateLine(line) {
   const loose = [
     [DATE_LINE_ISO_LOOSE, fromIso],
     [DATE_LINE_DOTTED_LOOSE, fromDotted],
+    [DATE_LINE_SPANNED_LOOSE, fromSpanned],
     [DATE_LINE_NAMED_LOOSE, fromNamed],
+    [DATE_LINE_DAY_FIRST_LOOSE, fromDayFirst],
     [DATE_LINE_NUMERIC_LOOSE, fromNumeric]
   ];
   for (const [re, make] of loose) {
     const m = line.match(re);
     const hit = m && make(m);
     if (hit && hasStrongTime(hit.title)) return hit;
+  }
+
+  // Last and least certain: the date buried mid-line. A note jotted down is
+  // short and unpunctuated ("dinner fri oct 9 7pm"); a full sentence that ends
+  // in a full stop is prose recounting a date, not an event being made.
+  const jotted = line.length <= 40 || !/[.!?]\s*$/.test(line);
+  if (jotted) {
+    const m = line.match(DATE_LINE_TRAILING);
+    const hit = m && fromTrailing(m);
+    if (hit && hasStrongTime(hit.title)) return hit;
+  }
+
+  const dateOnly = [
+    [DATE_ONLY_ISO, fromIso],
+    [DATE_ONLY_SPANNED, fromSpanned],
+    [DATE_ONLY_NAMED, fromNamed],
+    [DATE_ONLY_DAY_FIRST, fromDayFirst]
+  ];
+  for (const [re, make] of dateOnly) {
+    const m = line.match(re);
+    const hit = m && make(m);
+    if (hit) return hit;
   }
   return null;
 }
@@ -445,6 +573,7 @@ export function parseSchedule(rawText, opts = {}) {
   const contextLines = [];
   let locationHint = '';
   let ambiguousNumeric = false;
+  let headingAbove = '';
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -453,27 +582,37 @@ export function parseSchedule(rawText, opts = {}) {
     const loc = trimmed.match(LOCATION_LINE_RE);
     if (loc && !locationHint) locationHint = clean(loc[1]);
 
-    const hit = matchDateLine(trimmed);
+    const hit = matchDateLine(trimmed, today);
     if (!hit) {
       contextLines.push(trimmed);
+      // Listings put the name on its own line above the date: keep the last
+      // short line around in case the date line turns out to have no title.
+      if (!loc && !/https?:\/\//i.test(trimmed) && trimmed.length <= 80) {
+        headingAbove = clean(trimmed.replace(HEADING_LABEL_RE, ''));
+      }
       continue;
     }
 
-    const { monthIndex, days, explicitYear, title } = hit;
+    const { dates, explicitYear, title } = hit;
     if (hit.ambiguous) ambiguousNumeric = true;
 
     const { spans, masked } = buildSpans(title);
     const inline = collapseZoneChains(spans, masked, targetZone);
     const cleanTitle = inline.length ? stripSpansFromTitle(title, inline) : clean(title);
+    // A line that is nothing but a date and a time ("Mon, Sep 8 - 6 PM") leaves
+    // no title behind, so borrow the heading it sat under.
+    const usable = /[\p{L}\p{N}]/u.test(cleanTitle) && !NOISE_TITLE_RE.test(cleanTitle)
+      ? cleanTitle
+      : '';
 
     entries.push({
-      monthIndex,
-      days,
+      dates,
       explicitYear,
-      title: cleanTitle || clean(title),
+      title: usable || headingAbove || 'Event',
       inlineSpans: inline,
       raw: trimmed
     });
+    headingAbove = '';
   }
 
   const contextText = contextLines.join('\n');
@@ -502,13 +641,13 @@ export function parseSchedule(rawText, opts = {}) {
       ? entry.inlineSpans.map(s => ({ ...s, label: null }))
       : globalSessions;
 
-    for (const day of entry.days) {
-      const year = resolveYear(entry.monthIndex, day, entry.explicitYear, docYear, today);
+    for (const { monthIndex, day } of entry.dates) {
+      const year = resolveYear(monthIndex, day, entry.explicitYear, docYear, today);
 
       if (!slots.length) {
         events.push(makeEvent({
           title: entry.title,
-          year, monthIndex: entry.monthIndex, day,
+          year, monthIndex, day,
           allDay: true,
           targetZone,
           sourceZone: null,
@@ -521,13 +660,15 @@ export function parseSchedule(rawText, opts = {}) {
       for (const slot of slots) {
         const sourceZone = slot.zone || opts.sourceZone || targetZone;
         zonesSeen.add(sourceZone);
-        const start = wallToInstant(year, entry.monthIndex, day, slot.startHour, slot.startMinute, sourceZone);
-        const end = slot.endHour !== null
-          ? wallToInstant(year, entry.monthIndex, day, slot.endHour, slot.endMinute, sourceZone)
+        const start = wallToInstant(year, monthIndex, day, slot.startHour, slot.startMinute, sourceZone);
+        let end = slot.endHour !== null
+          ? wallToInstant(year, monthIndex, day, slot.endHour, slot.endMinute, sourceZone)
           : new Date(start.getTime() + defaultMinutes * 60000);
+        // "10 pm - 1 am" ends the following morning, not fifteen hours earlier.
+        if (end <= start) end = new Date(end.getTime() + 86400000);
         events.push(makeEvent({
           title: slots.length > 1 && slot.label ? `${entry.title} \u2014 ${slot.label}` : entry.title,
-          year, monthIndex: entry.monthIndex, day,
+          year, monthIndex, day,
           start, end,
           allDay: false,
           targetZone,
