@@ -1,0 +1,10 @@
+{
+  "name": "paste-to-calendar",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Chrome extension that turns pasted emails and schedules into calendar events.",
+  "type": "module",
+  "scripts": {
+    "test": "node tests/parser.test.mjs"
+  }
+}
