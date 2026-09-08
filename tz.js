@@ -24,18 +24,86 @@ export const TZ_ALIASES = {
   aest: 'Australia/Sydney', aedt: 'Australia/Sydney',
   acst: 'Australia/Adelaide', acdt: 'Australia/Adelaide',
   awst: 'Australia/Perth',
-  nzst: 'Pacific/Auckland', nzdt: 'Pacific/Auckland'
+  nzst: 'Pacific/Auckland', nzdt: 'Pacific/Auckland',
+  msk: 'Europe/Moscow', sast: 'Africa/Johannesburg',
+
+  // Zoom, Outlook and Teams spell the zone out in full rather than abbreviate
+  // it, so the written-out names are aliases in their own right. Keys hold one
+  // space between words; the lookup and the token pattern both allow a hyphen
+  // there too, for "Hawaii-Aleutian Standard Time".
+  'eastern time': 'America/New_York',
+  'eastern standard time': 'America/New_York',
+  'eastern daylight time': 'America/New_York',
+  'eastern prevailing time': 'America/New_York',
+  'central time': 'America/Chicago',
+  'central standard time': 'America/Chicago',
+  'central daylight time': 'America/Chicago',
+  'mountain time': 'America/Denver',
+  'mountain standard time': 'America/Denver',
+  'mountain daylight time': 'America/Denver',
+  'pacific time': 'America/Los_Angeles',
+  'pacific standard time': 'America/Los_Angeles',
+  'pacific daylight time': 'America/Los_Angeles',
+  'alaska time': 'America/Anchorage',
+  'alaskan time': 'America/Anchorage',
+  'alaska standard time': 'America/Anchorage',
+  'alaska daylight time': 'America/Anchorage',
+  'hawaii time': 'Pacific/Honolulu',
+  'hawaii standard time': 'Pacific/Honolulu',
+  'hawaii aleutian standard time': 'Pacific/Honolulu',
+  'atlantic time': 'America/Halifax',
+  'atlantic standard time': 'America/Halifax',
+  'atlantic daylight time': 'America/Halifax',
+  'greenwich mean time': 'UTC',
+  'coordinated universal time': 'UTC',
+  'universal time': 'UTC',
+  'british summer time': 'Europe/London',
+  'uk time': 'Europe/London',
+  'irish standard time': 'Europe/Dublin',
+  'central european time': 'Europe/Paris',
+  'central european summer time': 'Europe/Paris',
+  'eastern european time': 'Europe/Athens',
+  'eastern european summer time': 'Europe/Athens',
+  'western european time': 'Europe/Lisbon',
+  'india standard time': 'Asia/Kolkata',
+  'indian standard time': 'Asia/Kolkata',
+  'pakistan standard time': 'Asia/Karachi',
+  'gulf standard time': 'Asia/Dubai',
+  'china standard time': 'Asia/Shanghai',
+  'singapore time': 'Asia/Singapore',
+  'singapore standard time': 'Asia/Singapore',
+  'hong kong time': 'Asia/Hong_Kong',
+  'japan standard time': 'Asia/Tokyo',
+  'korea standard time': 'Asia/Seoul',
+  'korean standard time': 'Asia/Seoul',
+  'australian eastern standard time': 'Australia/Sydney',
+  'australian eastern daylight time': 'Australia/Sydney',
+  'australian central standard time': 'Australia/Adelaide',
+  'australian western standard time': 'Australia/Perth',
+  'new zealand standard time': 'Pacific/Auckland',
+  'new zealand daylight time': 'Pacific/Auckland',
+  'moscow standard time': 'Europe/Moscow',
+  'south africa standard time': 'Africa/Johannesburg',
+  'brasilia standard time': 'America/Sao_Paulo'
 };
 
-/** Every abbreviation the parser will recognise, longest first so `EST` wins over `ES`. */
+/**
+ * Every name the parser will recognise, longest first so `EST` wins over `ES`
+ * and "Eastern Standard Time" wins over "Eastern". Spaces in a key match a run
+ * of whitespace or a hyphen, so "Hawaii-Aleutian" reads the same as "Hawaii
+ * Aleutian".
+ */
 export const TZ_TOKEN_PATTERN = Object.keys(TZ_ALIASES)
   .sort((a, b) => b.length - a.length)
+  .map(key => key.replace(/ /g, '[\\s-]+'))
   .join('|');
 
 export function toIana(abbrev) {
   if (!abbrev) return null;
-  const key = String(abbrev).trim().toLowerCase().replace(/[^a-z]/g, '');
-  return TZ_ALIASES[key] || null;
+  const lower = String(abbrev).trim().toLowerCase();
+  // "E.T." and "Eastern  Time" both have to land on their key.
+  const spaced = lower.replace(/[^a-z]+/g, ' ').trim();
+  return TZ_ALIASES[spaced] || TZ_ALIASES[spaced.replace(/\s+/g, '')] || null;
 }
 
 export function localZone() {
@@ -88,6 +156,18 @@ export function wallToInstant(year, monthIndex, day, hour, minute, zone) {
     ts = naive - zoneOffsetMs(zone, new Date(ts));
   }
   return new Date(ts);
+}
+
+/**
+ * "15:00 UTC+2" names an offset, not a place with daylight-saving rules.
+ * `Intl` takes "+02:00" as a zone in its own right, so an offset becomes one
+ * and every helper here goes on working unchanged.
+ */
+export function offsetZoneName(offsetMinutes) {
+  if (offsetMinutes === 0) return 'UTC';
+  const sign = offsetMinutes < 0 ? '-' : '+';
+  const abs = Math.abs(offsetMinutes);
+  return `${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
 }
 
 /** Wall-clock fields of an instant as seen in `zone`. */

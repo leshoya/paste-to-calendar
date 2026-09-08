@@ -1,6 +1,8 @@
 // Turns pasted prose into event drafts. Pure functions, no DOM, no network.
 
-import { TZ_TOKEN_PATTERN, toIana, wallToInstant } from './tz.js';
+import {
+  TZ_TOKEN_PATTERN, toIana, wallToInstant, instantToWall, offsetZoneName, isValidZone
+} from './tz.js';
 
 const MONTHS = {
   jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2, apr: 3, april: 3,
@@ -14,6 +16,16 @@ const MONTH_RE = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:
 // their own prefixes plus "day", so each name needs spelling out here.
 const DOW_BARE = '(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:s|nes(?:day)?)?|thu(?:r|rs(?:day)?)?|fri(?:day)?|sat(?:ur(?:day)?)?|sun(?:day)?)';
 const DOW_RE = `${DOW_BARE}\\.?,?\\s+`;
+// Every spelling DOW_BARE accepts, so a weekday can be turned into a number.
+const DOW_INDEX = {
+  sun: 0, sunday: 0,
+  mon: 1, monday: 1,
+  tue: 2, tues: 2, tuesday: 2,
+  wed: 3, weds: 3, wednes: 3, wednesday: 3,
+  thu: 4, thur: 4, thurs: 4, thursday: 4,
+  fri: 5, friday: 5,
+  sat: 6, satur: 6, saturday: 6
+};
 const DAYNUM = '\\d{1,2}(?!\\d)(?:st|nd|rd|th)?';
 const DAYLIST = `${DAYNUM}(?:\\s*(?:-|\u2013|\u2014|&|,|and|to|through)\\s*${DAYNUM})*`;
 const SEP = '[:\\-\u2013\u2014|\u2022\u00b7\u22c5]';
@@ -24,9 +36,25 @@ const NOT_A_COUNT = '(?!\\s*(?:weeks?|days?|months?|years?|hours?|hrs?|minutes?|
 // emails just run them together: "August 3 at 3:00 pm", "Aug 12, 2026 3 PM".
 const STRICT = `\\s*${SEP}\\s*`;
 const GAP = `(?:\\s*${SEP}\\s*|\\s*,?\\s+(?:at\\s+|@\\s*)?)`;
-// Bullets, list numbers, and the field labels invites put in front of a date.
+// Field labels invites, confirmations and itineraries put in front of a date.
+// Kept in one list so LEAD can skip them and FIELD_LABEL_RE can read them back.
+const FIELD_LABELS = '(?:when|date|dates|day|time|times|start(?:s|ing)?(?:\\s+time)?|' +
+  'end(?:s|ing)?(?:\\s+time)?|finish(?:es)?|begins?|on|due(?:\\s+date)?|deadline|' +
+  'departs?|departure|arrives?|arrival|check[-\\s]?in|check[-\\s]?out|boarding|' +
+  'meeting|appointment|session|event|renewal|expires?)';
+// Bullets, list numbers, and those labels.
 const LEAD = '(?:[-*\u2022\u00b7>]+\\s*)?(?:\\[\\s*[x ]?\\s*\\]\\s*)?(?:\\d{1,2}[.)]\\s+)?' +
-  '(?:\\b(?:when|date|dates|day|time|starts?|on|due(?:\\s+date)?|deadline)\\b\\s*[:\\-\u2013\u2014]\\s*)?';
+  `(?:\\b${FIELD_LABELS}\\b\\s*[:\\-\u2013\u2014]\\s*)?`;
+const FIELD_LABEL_RE = new RegExp(
+  `^\\s*(?:[-*\u2022\u00b7>]+\\s*)?(?:\\[\\s*[x ]?\\s*\\]\\s*)?(?:\\d{1,2}[.)]\\s+)?\\b(${FIELD_LABELS})\\b\\s*[:\\-\u2013\u2014]\\s*`,
+  'i');
+// "Departs: ... / Arrives: ..." and "Starts: ... / Ends: ..." are two halves of
+// one event, not two events.
+const START_LABEL_RE = /^(?:start(?:s|ing)?(?:\s+time)?|begins?|departs?|departure|boarding|check[-\s]?in)$/i;
+const END_LABEL_RE = /^(?:end(?:s|ing)?(?:\s+time)?|finish(?:es)?|arrives?|arrival|check[-\s]?out)$/i;
+// Labels worth keeping as a title when the line leaves none behind. "Time:" and
+// "When:" name a field; "Deadline:" names the thing on the calendar.
+const TITLE_LABEL_RE = /^(?:due(?:\s+date)?|deadline|renewal|expires?|departs?|departure|arrives?|arrival|check[-\s]?in|check[-\s]?out|boarding)$/i;
 
 // How the date is parted from its title. TAIL_NONE is the line that is only a
 // date -- "October 5" under a heading -- and captures an empty title.
@@ -39,9 +67,10 @@ const TAIL_ISO_GAP = `(?:T(?=\\d)|${GAP})(.+)$`;
 
 const named = tail => new RegExp(
   `^\\s*${LEAD}(?:${DOW_RE})?(${MONTH_RE})\\.?\\s+(${DAYLIST})${NOT_A_COUNT}(?:\\s*,?\\s*(\\d{4}))?${tail}`, 'i');
-// "8 October 2026" -- the same date the way most of the world writes it.
+// "8 October 2026" -- the same date the way most of the world writes it, and
+// "the 8th of October", the way it is said out loud.
 const dayFirst = tail => new RegExp(
-  `^\\s*${LEAD}(?:${DOW_RE})?(${DAYNUM})\\s+(${MONTH_RE})\\.?(?:\\s*,?\\s*(\\d{4}))?${tail}`, 'i');
+  `^\\s*${LEAD}(?:the\\s+)?(?:${DOW_RE})?(${DAYNUM})\\s+(?:of\\s+)?(${MONTH_RE})\\.?(?:\\s*,?\\s*(\\d{4}))?${tail}`, 'i');
 const numeric = tail => new RegExp(
   `^\\s*${LEAD}(?:${DOW_RE})?(\\d{1,2})/(\\d{1,2})(?:/(\\d{2,4}))?${tail}`, 'i');
 // 2026-08-03 is unambiguous: always year, month, day.
@@ -77,6 +106,76 @@ const DATE_ONLY_NAMED = named(TAIL_NONE);
 const DATE_ONLY_DAY_FIRST = dayFirst(TAIL_NONE);
 const DATE_ONLY_ISO = iso(TAIL_NONE);
 
+// "Tomorrow at 9", "this Friday", "Monday: standup" -- a date said relative to
+// the day the text is being read on.
+const REL_DAY_WORD = '(?:(?:the\\s+)?day\\s+after\\s+tomorrow|tomorrow(?:\\s+(?:morning|afternoon|evening|night))?|' +
+  'tmrw|tmr|tonight|today|this\\s+(?:morning|afternoon|evening))';
+const relDay = tail => new RegExp(`^\\s*${LEAD}(${REL_DAY_WORD})${tail}`, 'i');
+const relDow = tail => new RegExp(
+  `^\\s*${LEAD}(?:(this|next|upcoming|coming)\\s+)?(${DOW_BARE})\\.?${tail}`, 'i');
+
+const REL_DAY_STRICT = relDay(TAIL_STRICT);
+const REL_DAY_GAP = relDay(TAIL_GAP);
+const REL_DAY_NONE = relDay(TAIL_NONE);
+const REL_DOW_STRICT = relDow(TAIL_STRICT);
+const REL_DOW_GAP = relDow(TAIL_GAP);
+const relDowRange = tail => new RegExp(
+  `^\\s*${LEAD}(?:(this|next|upcoming|coming)\\s+)?(${DOW_BARE})\\.?${RANGE_JOIN}(${DOW_BARE})\\.?${tail}`, 'i');
+const REL_DOW_RANGE_STRICT = relDowRange(TAIL_STRICT);
+const REL_DOW_RANGE_GAP = relDowRange(TAIL_GAP);
+
+// "every Tuesday", "weekly on Mondays", "Mondays and Wednesdays", "each weekday".
+const DOW_LIST = `${DOW_BARE}s?(?:\\s*(?:,|&|and|/|or)\\s*${DOW_BARE}s?)*`;
+const EVERY_RE = new RegExp(
+  `\\b(?:every|each)\\s+(other\\s+|2nd\\s+|second\\s+)?(days?|weekdays?|weeks?|${DOW_LIST})\\b`, 'i');
+const WEEKLY_RE = new RegExp(
+  `\\b(daily|weekly|bi-?weekly|fortnightly)\\b(?:\\s+on\\s+(${DOW_LIST}))?`, 'i');
+const PLURAL_DOW_RE = new RegExp(`\\b(?:on\\s+)?(${DOW_BARE}s(?:\\s*(?:,|&|and|/)\\s*${DOW_BARE}s)*)\\b`, 'i');
+const DOW_SCAN_RE = new RegExp(DOW_BARE, 'gi');
+
+const START_BOUND_RE = /\b(?:starting|starts|start|beginning|begins|from|as\s+of)\s+(?:on\s+)?(.+)$/i;
+const END_BOUND_RE = /\b(?:through|thru|until|till|ending|ends|to)\s+(?:on\s+)?(.+)$/i;
+const COUNT_BOUND_RE = /\bfor\s+(\d{1,2})\s+(weeks?|sessions?|occurrences?|times|meetings?)\b/i;
+const DATE_RANGE_TAIL_RE = new RegExp(
+  `(?:,|\\bfrom\\b|\\bbetween\\b)?\\s*((?:${MONTH_RE})\\.?\\s+${DAYNUM}(?:\\s*,?\\s*\\d{4})?)` +
+  `${RANGE_JOIN}((?:${MONTH_RE})\\.?\\s+${DAYNUM}(?:\\s*,?\\s*\\d{4})?)\\s*$`, 'i');
+// Unanchored date finders, for reading the bounds out of a recurrence clause.
+const ANY_NAMED_DATE = new RegExp(
+  `(?:${DOW_RE})?(${MONTH_RE})\\.?\\s+(${DAYNUM})(?:\\s*,?\\s*(\\d{4}))?`, 'i');
+const ANY_DAY_FIRST_DATE = new RegExp(
+  `\\b(${DAYNUM})\\s+(${MONTH_RE})\\.?(?:\\s*,?\\s*(\\d{4}))?`, 'i');
+const ANY_ISO_DATE = /\b(\d{4})-(\d{1,2})-(\d{1,2})\b/;
+const ANY_NUMERIC_DATE = /\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/;
+// Recurrence with no stated end still has to stop somewhere.
+const UNBOUNDED_OCCURRENCES = 8;
+const MAX_OCCURRENCES = 60;
+
+// How long a thing runs, when the text says so instead of giving an end time.
+const DUR_UNITS = '(hours?|hrs?|h|minutes?|mins?|m)';
+const DURATION_CUED_RE = new RegExp(
+  '(?:\\bfor\\s+|\\blasts?\\s+(?:for\\s+)?|\\bruns?\\s+(?:for\\s+)?|' +
+  '\\bduration\\s*[:\\-–]?\\s*|\\blength\\s*[:\\-–]?\\s*)' +
+  `(\\d{1,3}(?:\\.\\d+)?)\\s*${DUR_UNITS}\\b(?:\\s*(?:and\\s+)?(\\d{1,2})\\s*(?:minutes?|mins?|m)\\b)?`, 'i');
+const DURATION_PAREN_RE = new RegExp(
+  `[(\\[]\\s*(\\d{1,3}(?:\\.\\d+)?)\\s*${DUR_UNITS}\\b(?:\\s*(\\d{1,2})\\s*(?:minutes?|mins?|m)\\b)?\\s*[)\\]]`, 'i');
+// "a 45-minute call" names its own length without stopping being a title.
+const DURATION_ADJ_RE = new RegExp(`\\b(\\d{1,3})[-–]\\s?${DUR_UNITS}\\b`, 'i');
+
+// A zone written as a plain offset rather than a name.
+const UTC_OFFSET_RE = /\b(?:UTC|GMT)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b/i;
+// Written bare, an offset is only safe to read inside an ISO timestamp:
+// "09:00-10:00" is a range, not nine o'clock ten hours behind UTC.
+const ISO_OFFSET_RE = /T\d{1,2}:\d{2}(?::\d{2})?\s*([+-])(\d{2}):?(\d{2})\b/;
+
+// Prose that is announcing an event rather than recalling one. Only ever
+// trusted alongside a date and a real clock time.
+const SCHEDULE_CUE_RE = /\b(?:is\s+scheduled\s+for|are\s+scheduled\s+for|scheduled\s+for|is\s+set\s+for|will\s+be\s+held|will\s+take\s+place|takes\s+place|is\s+booked\s+for|is\s+confirmed\s+for|has\s+been\s+(?:scheduled|moved|rescheduled)\s+(?:for|to)|your\s+appointment|the\s+(?:meeting|call|interview|party|ceremony|class|session|webinar)\s+is)\b/i;
+// What the cue leaves dangling once the date and time are taken out of it.
+const TRAILING_CUE_RE = new RegExp(
+  '\\s*\\b(?:is|are|was|were|has\\s+been|have\\s+been|will\\s+be)\\s*(?:being\\s+)?' +
+  '(?:scheduled|rescheduled|booked|reserved|set|planned|confirmed|held)?\\s*(?:for|on|at|to)?\\s*$' +
+  '|\\s*\\b(?:scheduled|rescheduled|booked|reserved|planned|confirmed|held)\\s+(?:for|on|at|to)\\s*$', 'i');
+
 // Anything that looks like a written date, so the time scanner never sees it.
 const DATE_MASK_RES = [
   new RegExp(`${MONTH_RE}\\.?\\s+${DAYLIST}(?:\\s*,?\\s*\\d{4})?`, 'gi'),
@@ -86,6 +185,9 @@ const DATE_MASK_RES = [
   /\b\d{1,2}\.\d{1,2}\.\d{2,4}\b/g,
   // "(UTC-05:00)" is a label on the zone, not a time anyone is meeting at.
   /\(?\b(?:UTC|GMT)\s*[+-]\s*\d{1,2}(?::\d{2})?\)?/gi,
+  // Nor is the "+02:00" hung off the end of "2026-09-08T15:00+02:00". Only
+  // ever after the "T": a bare "-15:30" is the far end of a range.
+  /(?<=T\d{1,2}:\d{2}(?::\d{2})?)\s*[+-]\d{2}:?\d{2}\b/g,
   /\b(?:19|20)\d{2}\b/g
 ];
 
@@ -126,15 +228,89 @@ function maskDates(text) {
   return chars.join('');
 }
 
+// Text copied out of an HTML email arrives with its entities intact often
+// enough to be worth undoing before anything else looks at it.
+const HTML_ENTITIES = {
+  nbsp: ' ', ensp: ' ', emsp: ' ', thinsp: ' ', shy: '',
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+  ndash: '\u2013', mdash: '\u2014', minus: '-', hellip: '\u2026',
+  bull: '\u2022', middot: '\u00b7', sdot: '\u22c5', deg: '\u00b0',
+  lsquo: "'", rsquo: "'", ldquo: '"', rdquo: '"',
+  laquo: '\u00ab', raquo: '\u00bb', times: '\u00d7',
+  reg: '\u00ae', copy: '\u00a9', trade: '\u2122',
+  euro: '\u20ac', pound: '\u00a3', yen: '\u00a5'
+};
+
+function fromCodePoint(code, original) {
+  if (!Number.isFinite(code) || code < 9 || code > 0x10ffff) return original;
+  try { return String.fromCodePoint(code); } catch { return original; }
+}
+
+function decodeEntities(text) {
+  if (!text.includes('&')) return text;
+  return text
+    .replace(/&#x([0-9a-f]{1,6});/gi, (m, hex) => fromCodePoint(parseInt(hex, 16), m))
+    .replace(/&#(\d{1,7});/g, (m, dec) => fromCodePoint(parseInt(dec, 10), m))
+    .replace(/&([a-z]{2,8});/gi, (m, name) => {
+      const value = HTML_ENTITIES[name.toLowerCase()];
+      return value === undefined ? m : value;
+    });
+}
+
+// "Eastern Time (US and Canada)" is Zoom's way of writing ET. The zone name
+// itself is a token the parser knows; the region tag after it is noise.
+const ZONE_REGION_RE = /\s*\((?:US(?:A)?|United\s+States)\s*(?:(?:and|&|\/)\s*Canada)?\)/gi;
+
 function normalizeText(raw) {
-  return String(raw || '')
+  return decodeEntities(String(raw || ''))
     .replace(/\r\n?/g, '\n')
-    .replace(/\u00a0/g, ' ')
+    // Every space a word processor or an HTML mail might use in place of one.
+    .replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, ' ')
+    .replace(/[\u200b-\u200d\ufeff]/g, '')
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201c\u201d]/g, '"')
+    .replace(ZONE_REGION_RE, '')
+    // "4 o'clock" is a bare hour wearing a flourish.
+    .replace(/(\d{1,2})\s*o'?\s*clock\b/gi, '$1')
     // "3.30pm" and "3h30pm" are clock times. Only rewrite them when a meridiem
     // follows, so version numbers and decimals are left alone.
     .replace(/(\d{1,2})[.h](\d{2})(\s*(?:a\.?m\.?|p\.?m\.?))/gi, '$1:$2$3');
+}
+
+/** The offset a fixed-offset zone spells out: "UTC+2", "(GMT-04:00)", "+05:30". */
+function readOffsetMinutes(text) {
+  const m = text.match(UTC_OFFSET_RE) || text.match(ISO_OFFSET_RE);
+  if (!m) return null;
+  const hours = parseInt(m[2], 10);
+  const minutes = m[3] ? parseInt(m[3], 10) : 0;
+  if (hours > 14 || minutes > 59) return null;
+  return (m[1] === '-' ? -1 : 1) * (hours * 60 + minutes);
+}
+
+function durationToMinutes(value, unit, extraMinutes) {
+  const total = /^h/i.test(unit)
+    ? Math.round(parseFloat(value) * 60) + (extraMinutes ? parseInt(extraMinutes, 10) : 0)
+    : Math.round(parseFloat(value));
+  return total > 0 && total <= 24 * 60 ? total : null;
+}
+
+/**
+ * Read "for 45 minutes", "(1.5 hours)" or "Duration: 90 min" out of a fragment.
+ * Returns the length and the fragment with the phrase taken out -- except for
+ * the adjective form, where "a 45-minute call" is the title and stays whole.
+ */
+function extractDuration(text) {
+  for (const re of [DURATION_PAREN_RE, DURATION_CUED_RE, DURATION_ADJ_RE]) {
+    const m = text.match(re);
+    if (!m) continue;
+    const minutes = durationToMinutes(m[1], m[2], m[3]);
+    if (!minutes) continue;
+    const cleaned = re === DURATION_ADJ_RE
+      ? text
+      : `${text.slice(0, m.index)} ${text.slice(m.index + m[0].length)}`;
+    return { minutes, text: cleaned };
+  }
+  return { minutes: null, text };
 }
 
 // ---------------------------------------------------------------- time tokens
@@ -284,6 +460,18 @@ function buildSpans(sentence) {
       break;
     }
   }
+
+  // A zone written as an offset -- "15:00 UTC+2" -- names no place to look up,
+  // but "+02:00" is a zone `Intl` understands, so it stands in for one.
+  const offsetMinutes = readOffsetMinutes(sentence);
+  if (offsetMinutes !== null) {
+    const zone = offsetZoneName(offsetMinutes);
+    if (isValidZone(zone)) {
+      for (const span of spans) {
+        if (!span.zone) span.zone = zone;
+      }
+    }
+  }
   return { spans, masked, tokens };
 }
 
@@ -362,6 +550,53 @@ function expandDays(raw) {
   return [...new Set(out)];
 }
 
+/** Today's calendar date, as read in the zone the events will be shown in. */
+function todayInZone(today, zone) {
+  const w = instantToWall(today, zone);
+  return {
+    year: w.year,
+    monthIndex: w.month - 1,
+    day: w.day,
+    dow: new Date(Date.UTC(w.year, w.month - 1, w.day)).getUTCDay()
+  };
+}
+
+function shiftDays(fields, n) {
+  const d = new Date(Date.UTC(fields.year, fields.monthIndex, fields.day + n));
+  return {
+    year: d.getUTCFullYear(), monthIndex: d.getUTCMonth(),
+    day: d.getUTCDate(), dow: d.getUTCDay()
+  };
+}
+
+function relDayOffset(word) {
+  const w = word.toLowerCase();
+  if (/day\s+after\s+tomorrow/.test(w)) return 2;
+  if (/^(?:tomorrow|tmrw|tmr)/.test(w)) return 1;
+  return 0;
+}
+
+function weekdayIndex(word) {
+  const key = word.toLowerCase().replace(/\.$/, '').replace(/s$/, '');
+  return DOW_INDEX[word.toLowerCase().replace(/\.$/, '')] ?? DOW_INDEX[key];
+}
+
+/**
+ * How many days forward to the weekday named. A bare or "this" weekday is the
+ * next one, today included; "next Friday" said on a Wednesday is the Friday of
+ * the following week, not the one two days off.
+ */
+function daysToWeekday(qualifier, dowWord, todayFields) {
+  const target = weekdayIndex(dowWord);
+  if (target === undefined) return null;
+  let delta = (target - todayFields.dow + 7) % 7;
+  if (/^next$/i.test(qualifier || '')) {
+    if (delta === 0) delta = 7;
+    if (todayFields.dow + delta <= 6) delta += 7;
+  }
+  return delta;
+}
+
 function documentYear(text) {
   const years = (text.match(/\b(?:20\d{2})\b/g) || []).map(Number);
   return years.length ? years[0] : null;
@@ -386,6 +621,9 @@ function stripSpansFromTitle(title, spans) {
     out = out.slice(0, s.textStart) + ' ' + out.slice(s.textEnd);
   }
   out = out
+    // The offset a zone was written as sits outside the time token, because
+    // the time scanner is made to look straight past it.
+    .replace(/\(?\s*\b(?:UTC|GMT)\s*[+-]\s*\d{1,2}(?::\d{2})?\s*\)?/gi, ' ')
     .replace(/[([{]\s*[,;\-\u2013\u2014]*\s*[)\]}]/g, ' ')
     .replace(/\s*[([{]\s*$/, ' ')
     .replace(/^\s*[)\]}]\s*/, ' ');
@@ -418,7 +656,7 @@ function hasStrongTime(str) {
  * when the title actually holds a time, which is what keeps prose like
  * "We spent August 3 weeks on this" from becoming an event.
  */
-function matchDateLine(line, today) {
+function matchDateLine(line, today, todayFields) {
   // A weekday in brackets after the date is a restatement, not a title.
   const trimTitle = t => t.replace(PAREN_DOW_RE, '');
 
@@ -500,6 +738,31 @@ function matchDateLine(line, today) {
     return build(month - 1, [day], parseInt(m[3], 10), m[4]);
   };
 
+  // Dates said relative to the day the text is read. These already know their
+  // own year, so they hand back whole dates rather than a month and a day.
+  const relative = (dates, title) => ({
+    dates, explicitYear: dates[0].year, title: trimTitle(title),
+    ambiguous: false, relative: true
+  });
+  const fromRelDay = m => relative([shiftDays(todayFields, relDayOffset(m[1]))], m[2]);
+  const fromRelDow = m => {
+    const delta = daysToWeekday(m[1], m[2], todayFields);
+    return delta === null ? null : relative([shiftDays(todayFields, delta)], m[3]);
+  };
+  // "Wed - Fri: Travel" -- a run of weekdays with no dates on them at all.
+  const fromRelDowRange = m => {
+    const first = daysToWeekday(m[1], m[2], todayFields);
+    const last = weekdayIndex(m[3]);
+    if (first === null || last === undefined) return null;
+    const dates = [];
+    for (let step = 0; step < 7; step++) {
+      const at = shiftDays(todayFields, first + step);
+      dates.push(at);
+      if (at.dow === last) return relative(dates, m[4]);
+    }
+    return null;
+  };
+
   const shapes = [
     [DATE_LINE_ISO, fromIso],
     [DATE_LINE_DOTTED, fromDotted],
@@ -528,6 +791,28 @@ function matchDateLine(line, today) {
     if (hit && hasStrongTime(hit.title)) return hit;
   }
 
+  // Only once no written date has matched: "Tomorrow at 9", "Monday: standup".
+  const relStrict = [
+    [REL_DAY_STRICT, fromRelDay],
+    [REL_DOW_RANGE_STRICT, fromRelDowRange],
+    [REL_DOW_STRICT, fromRelDow]
+  ];
+  for (const [re, make] of relStrict) {
+    const m = line.match(re);
+    const hit = m && make(m);
+    if (hit) return hit;
+  }
+  const relLoose = [
+    [REL_DAY_GAP, fromRelDay],
+    [REL_DOW_RANGE_GAP, fromRelDowRange],
+    [REL_DOW_GAP, fromRelDow]
+  ];
+  for (const [re, make] of relLoose) {
+    const m = line.match(re);
+    const hit = m && make(m);
+    if (hit && hasStrongTime(hit.title)) return hit;
+  }
+
   // Last and least certain: the date buried mid-line. A note jotted down is
   // short and unpunctuated ("dinner fri oct 9 7pm"); a full sentence that ends
   // in a full stop is prose recounting a date, not an event being made.
@@ -542,7 +827,8 @@ function matchDateLine(line, today) {
     [DATE_ONLY_ISO, fromIso],
     [DATE_ONLY_SPANNED, fromSpanned],
     [DATE_ONLY_NAMED, fromNamed],
-    [DATE_ONLY_DAY_FIRST, fromDayFirst]
+    [DATE_ONLY_DAY_FIRST, fromDayFirst],
+    [REL_DAY_NONE, fromRelDay]
   ];
   for (const [re, make] of dateOnly) {
     const m = line.match(re);
@@ -550,6 +836,200 @@ function matchDateLine(line, today) {
     if (hit) return hit;
   }
   return null;
+}
+
+// ------------------------------------------------------------------ recurrence
+
+/** The first date written anywhere in a fragment, whatever shape it is in. */
+function findDateIn(text, todayFields, docYear) {
+  const asOf = new Date(Date.UTC(todayFields.year, todayFields.monthIndex, todayFields.day));
+  const whole = (monthIndex, day, explicit) => {
+    if (monthIndex === undefined || monthIndex < 0 || monthIndex > 11) return null;
+    if (!day || day < 1 || day > 31) return null;
+    const year = explicit
+      ? (explicit < 100 ? 2000 + explicit : explicit)
+      : resolveYear(monthIndex, day, null, docYear, asOf);
+    const d = new Date(Date.UTC(year, monthIndex, day));
+    return { year, monthIndex, day, dow: d.getUTCDay() };
+  };
+  const monthOf = word => MONTHS[word.toLowerCase().replace(/\.$/, '')];
+
+  const iso = text.match(ANY_ISO_DATE);
+  if (iso) {
+    const hit = whole(parseInt(iso[2], 10) - 1, parseInt(iso[3], 10), parseInt(iso[1], 10));
+    if (hit) return hit;
+  }
+  const named = text.match(ANY_NAMED_DATE);
+  if (named) {
+    const hit = whole(monthOf(named[1]), parseInt(named[2], 10), named[3] && parseInt(named[3], 10));
+    if (hit) return hit;
+  }
+  const dayFirst = text.match(ANY_DAY_FIRST_DATE);
+  if (dayFirst) {
+    const hit = whole(monthOf(dayFirst[2]), parseInt(dayFirst[1], 10), dayFirst[3] && parseInt(dayFirst[3], 10));
+    if (hit) return hit;
+  }
+  const numeric = text.match(ANY_NUMERIC_DATE);
+  if (numeric) {
+    const a = parseInt(numeric[1], 10);
+    const b = parseInt(numeric[2], 10);
+    const year = numeric[3] && parseInt(numeric[3], 10);
+    const hit = a > 12 ? whole(b - 1, a, year) : whole(a - 1, b, year);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function daysBetween(from, to) {
+  return Math.round(
+    (Date.UTC(to.year, to.monthIndex, to.day) - Date.UTC(from.year, from.monthIndex, from.day)) / 86400000
+  );
+}
+
+/**
+ * "Team sync every Tuesday at 10am starting Sep 8 through Sep 29" -- one line
+ * standing for a run of events. The repeat is expanded into real dates rather
+ * than carried as a rule, so every route out of here keeps working unchanged.
+ * A repeat with no stated end stops after UNBOUNDED_OCCURRENCES, and says so.
+ */
+function matchRecurringLine(line, todayFields, docYear) {
+  const every = line.match(EVERY_RE);
+  const weekly = line.match(WEEKLY_RE);
+  const plural = (every || weekly) ? null : line.match(PLURAL_DOW_RE);
+  if (!every && !weekly && !plural) return null;
+
+  let interval = 1;
+  let listText = null;
+  let kind = 'weekly';
+  if (every) {
+    const what = every[2].toLowerCase();
+    if (every[1]) interval = 2;
+    if (/^days?$/.test(what)) kind = 'daily';
+    else if (/^weekdays?$/.test(what)) kind = 'weekdays';
+    else if (/^weeks?$/.test(what)) kind = 'sameday';
+    else listText = every[2];
+  } else if (weekly) {
+    const word = weekly[1].toLowerCase();
+    if (word === 'daily') kind = 'daily';
+    else if (/^bi-?weekly$|^fortnightly$/.test(word)) interval = 2;
+    listText = weekly[2] || null;
+    if (!listText && kind !== 'daily') kind = 'sameday';
+  } else {
+    listText = plural[1];
+  }
+
+  // Where the run starts and stops. Whichever clause states a bound is also
+  // the point the title stops at.
+  let cutAt = line.length;
+  const noteCut = i => { if (i >= 0 && i < cutAt) cutAt = i; };
+  let startDate = null;
+  let endDate = null;
+  let maxCount = null;
+  let limitDays = null;
+
+  const range = line.match(DATE_RANGE_TAIL_RE);
+  if (range) {
+    const from = findDateIn(range[1], todayFields, docYear);
+    const to = findDateIn(range[2], todayFields, docYear);
+    if (from && to) { startDate = from; endDate = to; noteCut(range.index); }
+  }
+  if (!endDate) {
+    const end = line.match(END_BOUND_RE);
+    const at = end && findDateIn(end[1], todayFields, docYear);
+    if (at) { endDate = at; noteCut(end.index); }
+  }
+  if (!startDate) {
+    const head = line.slice(0, cutAt);
+    const start = head.match(START_BOUND_RE);
+    const at = start && findDateIn(start[1], todayFields, docYear);
+    if (at) { startDate = at; noteCut(start.index); }
+  }
+  const count = line.match(COUNT_BOUND_RE);
+  if (count) {
+    const n = parseInt(count[1], 10);
+    if (n > 0) {
+      if (/^weeks?$/i.test(count[2])) limitDays = n * 7 - 1;
+      else maxCount = n;
+      noteCut(count.index);
+    }
+  }
+
+  const from = startDate || todayFields;
+  const days = new Set();
+  if (kind === 'daily') for (let d = 0; d < 7; d++) days.add(d);
+  else if (kind === 'weekdays') for (let d = 1; d <= 5; d++) days.add(d);
+  else if (listText) {
+    for (const m of listText.matchAll(DOW_SCAN_RE)) {
+      const idx = weekdayIndex(m[0]);
+      if (idx !== undefined) days.add(idx);
+    }
+  }
+  if (kind === 'sameday' && !days.size) days.add(from.dow);
+  if (!days.size) return null;
+
+  let first = null;
+  for (let step = 0; step < 7 && !first; step++) {
+    const at = shiftDays(from, step);
+    if (days.has(at.dow)) first = at;
+  }
+  if (!first) return null;
+  if (endDate && daysBetween(first, endDate) < 0) return null;
+
+  const bounded = Boolean(endDate) || limitDays !== null || maxCount !== null;
+  const span = endDate ? daysBetween(first, endDate) : (limitDays !== null ? limitDays : 366);
+  const cap = Math.min(maxCount || MAX_OCCURRENCES, bounded ? MAX_OCCURRENCES : UNBOUNDED_OCCURRENCES);
+  const dates = [];
+  for (let step = 0; step <= span && dates.length < cap; step++) {
+    const at = shiftDays(first, step);
+    if (!days.has(at.dow)) continue;
+    if (interval > 1 && Math.floor(step / 7) % interval !== 0) continue;
+    dates.push(at);
+  }
+  if (!dates.length) return null;
+
+  // The title is what is left once the bounds and the repeat phrase are gone.
+  let title = line.slice(0, cutAt);
+  const cuts = [every, weekly, plural]
+    .filter(m => m && m.index < title.length)
+    .sort((a, b) => b.index - a.index);
+  for (const m of cuts) {
+    title = `${title.slice(0, m.index)} ${title.slice(Math.min(m.index + m[0].length, title.length))}`;
+  }
+  title = title
+    .replace(FIELD_LABEL_RE, '')
+    .replace(/^\s*[-*•·>]+\s*/, '')
+    // "Sep 8 through Sep 29" reads as one range and takes its own "starting"
+    // with it, leaving the word behind on the end of the title.
+    .replace(/\b(?:starting|starts|start|beginning|begins|as\s+of|from|through|thru|until|till|ending|ends|to|on|every|each)\s*$/i, '');
+  // A repeat is only believed when it carries a clock time, states its own
+  // bounds, or is written as a list entry -- "Every Friday: deploy freeze".
+  // Short of that, "we met every Tuesday last quarter" would fill a calendar.
+  const phrase = every || weekly || plural;
+  const listed = /^\s*(?:[-*•·>]+\s*)?$/.test(line.slice(0, phrase.index)) &&
+    new RegExp(`^\\s*${SEP}\\s*\\S`).test(line.slice(phrase.index + phrase[0].length));
+  if (!bounded && !listed && !hasStrongTime(title)) return null;
+
+  return {
+    dates,
+    explicitYear: dates[0].year,
+    title,
+    ambiguous: false,
+    recurring: true,
+    explicitEvery: Boolean(every),
+    unbounded: !bounded
+  };
+}
+
+/**
+ * A sentence announcing an event rather than a line listing one: "Your
+ * appointment is scheduled for Monday, September 14 at 2:30 PM." Only ever
+ * read when the wording says a thing is being scheduled, and only kept when
+ * the caller finds a real clock time in what comes back.
+ */
+function matchProseSentence(sentence, today, todayFields) {
+  if (!SCHEDULE_CUE_RE.test(sentence)) return null;
+  const hit = matchDateLine(sentence.replace(/[.!?]+\s*$/, '').trim(), today, todayFields);
+  return hit ? { ...hit, prose: true } : null;
 }
 
 // ---------------------------------------------------------------------- main
@@ -574,6 +1054,9 @@ export function parseSchedule(rawText, opts = {}) {
   let locationHint = '';
   let ambiguousNumeric = false;
   let headingAbove = '';
+  let usedRelative = false;
+  let unboundedRepeat = false;
+  const todayFields = todayInZone(today, targetZone);
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -582,8 +1065,33 @@ export function parseSchedule(rawText, opts = {}) {
     const loc = trimmed.match(LOCATION_LINE_RE);
     if (loc && !locationHint) locationHint = clean(loc[1]);
 
-    const hit = matchDateLine(trimmed, today);
-    if (!hit) {
+    const labelHit = trimmed.match(FIELD_LABEL_RE);
+    const label = labelHit ? clean(labelHit[1]) : '';
+
+    // A repeat only outranks a plain date line when it says "every" outright,
+    // so "Sep 8: weekly team sync" stays the single event it looks like -- and
+    // never when that would trade dates the line states for a guess at how
+    // many times the thing runs.
+    const dated = matchDateLine(trimmed, today, todayFields);
+    const repeat = matchRecurringLine(trimmed, todayFields, docYear);
+    const preferRepeat = repeat && (!dated ||
+      (repeat.explicitEvery && !(repeat.unbounded && dated.dates.length > 1)));
+    const hits = [];
+    let unmatched = [];
+    if (preferRepeat) hits.push(repeat);
+    else if (dated) hits.push(dated);
+    else {
+      // Nothing listed, so read the line as prose and see if it is announcing
+      // something. Sentences that are not keep their place as context.
+      for (const sentence of splitSentences(trimmed)) {
+        const prose = matchProseSentence(sentence, today, todayFields);
+        if (prose) hits.push(prose);
+        else unmatched.push(sentence);
+      }
+      if (!hits.length) unmatched = [trimmed];
+    }
+
+    if (!hits.length) {
       contextLines.push(trimmed);
       // Listings put the name on its own line above the date: keep the last
       // short line around in case the date line turns out to have no title.
@@ -592,30 +1100,59 @@ export function parseSchedule(rawText, opts = {}) {
       }
       continue;
     }
+    if (unmatched.length) contextLines.push(...unmatched);
 
-    const { dates, explicitYear, title } = hit;
-    if (hit.ambiguous) ambiguousNumeric = true;
+    for (const hit of hits) {
+      const { dates, explicitYear } = hit;
+      if (hit.ambiguous) ambiguousNumeric = true;
+      if (hit.relative) usedRelative = true;
+      if (hit.unbounded) unboundedRepeat = true;
 
-    const { spans, masked } = buildSpans(title);
-    const inline = collapseZoneChains(spans, masked, targetZone);
-    const cleanTitle = inline.length ? stripSpansFromTitle(title, inline) : clean(title);
-    // A line that is nothing but a date and a time ("Mon, Sep 8 - 6 PM") leaves
-    // no title behind, so borrow the heading it sat under.
-    const usable = /[\p{L}\p{N}]/u.test(cleanTitle) && !NOISE_TITLE_RE.test(cleanTitle)
-      ? cleanTitle
-      : '';
+      // "for 45 minutes" says how long, not when, and would otherwise sit in
+      // the title and confuse the time scanner.
+      const { minutes, text: title } = extractDuration(hit.title);
+      const { spans, masked } = buildSpans(title);
+      const inline = collapseZoneChains(spans, masked, targetZone);
+      let cleanTitle = inline.length ? stripSpansFromTitle(title, inline) : clean(title);
+      // Prose is only ever an event when it carries a real time, and it leaves
+      // the tail of its own cue behind: "Your appointment is scheduled for".
+      if (hit.prose) {
+        if (!inline.length) continue;
+        cleanTitle = clean(cleanTitle.replace(TRAILING_CUE_RE, ''));
+      }
+      // A line that is nothing but a date and a time ("Mon, Sep 8 - 6 PM")
+      // leaves no title behind, so borrow the heading it sat under, or the
+      // label that introduced it.
+      const usable = /[\p{L}\p{N}]/u.test(cleanTitle) && !NOISE_TITLE_RE.test(cleanTitle)
+        ? cleanTitle
+        : '';
+      const fromLabel = TITLE_LABEL_RE.test(label)
+        ? label.replace(/\b[a-z]/, c => c.toUpperCase())
+        : '';
 
-    entries.push({
-      dates,
-      explicitYear,
-      title: usable || headingAbove || 'Event',
-      inlineSpans: inline,
-      raw: trimmed
-    });
-    headingAbove = '';
+      entries.push({
+        dates,
+        explicitYear,
+        title: usable || headingAbove || fromLabel || 'Event',
+        inlineSpans: inline,
+        durationMinutes: minutes,
+        role: START_LABEL_RE.test(label) ? 'start' : END_LABEL_RE.test(label) ? 'end' : null,
+        raw: trimmed
+      });
+    }
+    // A labelled line is one field of a block -- "Starts:" under "Kickoff" --
+    // so the heading above it still belongs to whatever comes next.
+    if (!label) headingAbove = '';
   }
 
   const contextText = contextLines.join('\n');
+  // "Duration: 45 minutes" on its own line sets the length for the whole paste.
+  let contextDuration = null;
+  for (const line of contextLines) {
+    if (!/^\s*(?:duration|length|runs?\s+for|lasts?)\b/i.test(line)) continue;
+    const found = extractDuration(line).minutes;
+    if (found) { contextDuration = found; break; }
+  }
 
   // Session times stated once and meant for every date on the list.
   const globalSessions = [];
@@ -641,8 +1178,12 @@ export function parseSchedule(rawText, opts = {}) {
       ? entry.inlineSpans.map(s => ({ ...s, label: null }))
       : globalSessions;
 
-    for (const { monthIndex, day } of entry.dates) {
-      const year = resolveYear(monthIndex, day, entry.explicitYear, docYear, today);
+    const minutes = entry.durationMinutes || contextDuration || defaultMinutes;
+
+    for (const at of entry.dates) {
+      const { monthIndex, day } = at;
+      // A relative or repeating date worked its own year out already.
+      const year = at.year || resolveYear(monthIndex, day, entry.explicitYear, docYear, today);
 
       if (!slots.length) {
         events.push(makeEvent({
@@ -652,7 +1193,8 @@ export function parseSchedule(rawText, opts = {}) {
           targetZone,
           sourceZone: null,
           contextText, meetingUrl, locationHint,
-          sourceLine: entry.raw
+          sourceLine: entry.raw,
+          role: entry.role
         }));
         continue;
       }
@@ -663,7 +1205,7 @@ export function parseSchedule(rawText, opts = {}) {
         const start = wallToInstant(year, monthIndex, day, slot.startHour, slot.startMinute, sourceZone);
         let end = slot.endHour !== null
           ? wallToInstant(year, monthIndex, day, slot.endHour, slot.endMinute, sourceZone)
-          : new Date(start.getTime() + defaultMinutes * 60000);
+          : new Date(start.getTime() + minutes * 60000);
         // "10 pm - 1 am" ends the following morning, not fifteen hours earlier.
         if (end <= start) end = new Date(end.getTime() + 86400000);
         events.push(makeEvent({
@@ -675,12 +1217,14 @@ export function parseSchedule(rawText, opts = {}) {
           sourceZone,
           sourceWall: { hour: slot.startHour, minute: slot.startMinute },
           contextText, meetingUrl, locationHint,
-          sourceLine: entry.raw
+          sourceLine: entry.raw,
+          role: entry.role
         }));
       }
     }
   }
 
+  mergeStartEndPairs(events);
   events.sort((a, b) => (a.startIso || '').localeCompare(b.startIso || ''));
 
   if (!entries.length) {
@@ -700,6 +1244,13 @@ export function parseSchedule(rawText, opts = {}) {
   if (ambiguousNumeric) {
     warnings.push('Dates like 3/4 were read US-style, month first. Check them if the source is not US.');
   }
+  if (usedRelative) {
+    const label = `${todayFields.year}-${String(todayFields.monthIndex + 1).padStart(2, '0')}-${String(todayFields.day).padStart(2, '0')}`;
+    warnings.push(`Words like "tomorrow" and "Friday" were read against today, ${label}.`);
+  }
+  if (unboundedRepeat) {
+    warnings.push(`A repeat with no end date — the first ${UNBOUNDED_OCCURRENCES} were made. Untick any you don't want.`);
+  }
   const stale = events.find(e => e.start && new Date(e.start) < new Date(today.getTime() - 60 * 86400000));
   if (stale) warnings.push('Some dates land more than two months in the past. Check the year.');
   if (!opts.sourceZone && zonesSeen.size && ![...zonesSeen].some(z => z !== targetZone)) {
@@ -707,6 +1258,24 @@ export function parseSchedule(rawText, opts = {}) {
   }
 
   return { events, warnings, context: contextText, urls };
+}
+
+/**
+ * "Departs: ... / Arrives: ..." and "Starts: ... / Ends: ..." are one event
+ * written across two lines. Fold the second into the first as its end time.
+ */
+function mergeStartEndPairs(events) {
+  for (let i = events.length - 2; i >= 0; i--) {
+    const opening = events[i];
+    const closing = events[i + 1];
+    if (opening.role !== 'start' || closing.role !== 'end') continue;
+    if (opening.allDay || closing.allDay) continue;
+    const gap = new Date(closing.start) - new Date(opening.start);
+    if (gap <= 0 || gap > 36 * 3600000) continue;
+    opening.end = closing.start;
+    events.splice(i + 1, 1);
+  }
+  for (const ev of events) delete ev.role;
 }
 
 function makeEvent(o) {
@@ -724,6 +1293,7 @@ function makeEvent(o) {
   return {
     id: cryptoId(),
     include: true,
+    role: o.role || null,
     title: o.title,
     description: details.join('\n\n'),
     location: o.locationHint || (o.meetingUrl ? 'Online' : ''),
