@@ -110,13 +110,63 @@ Oct 1 - Design review (12-1 pm ET)
 The first session of the day will be at 12 pm ET. Evening sessions are at 8 pm ET.
 ```
 
-Time zones are read from `ET EST EDT CT MT PT AKT HST UTC GMT BST CET IST JST AEST` and friends, then converted to yours. When one time is written several ways — `12 pm ET/11 am CT/10 am MT/9 am PT` — it's treated as one event, not four.
+Dates said relative to the day you're reading, resolved against today in your own zone:
 
-Also picked up: Zoom, Meet, Teams and Webex links; a line starting with `Location:`; the year, taken from anywhere in the text.
+```
+Tomorrow at 9am: Standup
+Tonight: Dinner 7:30pm
+Next Monday at 10am: 1:1 with Sam
+Monday: Standup 9am                   (the next Monday coming)
+Wed - Fri: Offsite                    (expands to three events)
+dinner w/ mum tomorrow 7pm            (the date can sit mid-line)
+```
 
-Deliberately ignored: dates buried mid-sentence, like the "July 30th" reminder note above. Only lines that *start* with a date become events.
+`this Friday` is the next one, today included. `next Friday` is the Friday of the following week, so saying it on a Wednesday doesn't mean the day after tomorrow. Anything read this way is flagged in the warnings with the date it took as today.
 
-What it doesn't do: recurring events ("every Tuesday"), relative dates ("next Thursday"), or day-first dates (`3/8` reads as March 8, not 8 March).
+Repeats, expanded into real events you can untick one by one:
+
+```
+Team sync every Tuesday at 10am starting Sep 8 through Sep 29
+Standup every weekday at 9:15am until Oct 2
+Yoga on Mondays and Wednesdays at 6pm, Sep 7 - Oct 30
+Retro every other Friday at 2pm starting Sep 11 for 6 occurrences
+```
+
+A repeat that never says when to stop gets its first eight, and says so. Bounds are read from `starting`/`from`, `through`/`until`, `for N weeks`, or a date range on the end of the line.
+
+How long something runs, when the text says that instead of an end time:
+
+```
+Sep 10: Coffee chat 11am for 30 minutes
+Sep 10: Workshop 1pm (1.5 hours)
+Duration: 45 minutes                  (on its own line, for the whole paste)
+```
+
+The labelled blocks that invites, confirmations and itineraries are built out of:
+
+```
+Sprint planning                       Flight AA123
+Date: Tuesday, September 8            Departs: Sep 12, 8:15 AM  Newark (EWR)
+Time: 3:00 PM - 4:00 PM ET            Arrives: Sep 12, 9:40 AM  Boston (BOS)
+Location: Room 2B
+```
+
+`Starts:`/`Ends:` and `Departs:`/`Arrives:` are two halves of one event, not two events — the second becomes the first one's end time, and whatever else is on the line becomes the location. `Deadline:`, `Due:` and `Check-in:` name the event when the line leaves no other title.
+
+Prose, but only when it's announcing something rather than recalling it:
+
+```
+Your appointment is scheduled for Monday, September 14 at 2:30 PM.
+The interview will be held on October 6 at 11:00 AM in Room 4.
+```
+
+Time zones are read from `ET EST EDT CT MT PT AKT HST UTC GMT BST CET IST JST AEST` and friends, from names written out in full the way Zoom and Outlook write them — `Eastern Time (US and Canada)`, `India Standard Time` — and from plain offsets, `15:00 UTC+2` or `09:00 (GMT-04:00)`. When one time is written several ways — `12 pm ET/11 am CT/10 am MT/9 am PT` — it's treated as one event, not four.
+
+Also picked up: Zoom, Meet, Teams and Webex links; a line starting with `Location:`; the year, taken from anywhere in the text. Text copied out of an HTML email keeps its entities — `&nbsp;`, `&amp;`, `&ndash;` — and those are decoded before anything else looks at them.
+
+Deliberately ignored: dates buried in a sentence that is recounting rather than announcing — the "July 30th" reminder note above, or "we met every Tuesday last quarter". Mail headers (`From:`, `Sent:`, `To:`) and the `On … wrote:` line above a quoted reply are dropped outright, dates and all.
+
+What it doesn't do: day-first numeric dates (`3/8` reads as March 8, not 8 March — spell the month out and it's unambiguous), or repeats that aren't weekly, every-other-weekly, or daily.
 
 ## Optional: Claude for messy text
 
@@ -148,3 +198,6 @@ Pasted text stays in the browser. Nothing is sent anywhere unless you click **Ad
 | `background.js` | Google OAuth, Calendar API writes, right-click menu |
 | `popup.js` / `popup.html` / `popup.css` | The review screen |
 | `options.js` / `options.html` | Settings |
+| `tests/` | Three suites over `parser.js`, run with `npm test` (no dependencies, just Node) |
+
+`tests/parser.test.mjs` covers the separator, date and time shapes; `tests/formats.test.mjs` the way calendars, listings and phones lay them out; `tests/emails.test.mjs` what arrives in a mailbox — HTML mail, labelled invite blocks, itineraries, repeats and relative dates. Every suite also asserts the things that must *not* become events.

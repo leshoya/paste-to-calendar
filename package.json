@@ -5,6 +5,6 @@
   "description": "Chrome extension that turns pasted emails and schedules into calendar events.",
   "type": "module",
   "scripts": {
-    "test": "node tests/parser.test.mjs && node tests/formats.test.mjs"
+    "test": "node tests/parser.test.mjs && node tests/formats.test.mjs && node tests/emails.test.mjs"
   }
 }

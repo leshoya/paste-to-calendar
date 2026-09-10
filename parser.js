@@ -123,6 +123,18 @@ const relDowRange = tail => new RegExp(
   `^\\s*${LEAD}(?:(this|next|upcoming|coming)\\s+)?(${DOW_BARE})\\.?${RANGE_JOIN}(${DOW_BARE})\\.?${tail}`, 'i');
 const REL_DOW_RANGE_STRICT = relDowRange(TAIL_STRICT);
 const REL_DOW_RANGE_GAP = relDowRange(TAIL_GAP);
+// "dinner w/ mum tomorrow 7pm" -- the same note-shaped line as
+// DATE_LINE_TRAILING, with a relative day in place of a written date.
+const REL_DAY_TRAILING = new RegExp(
+  `^\\s*${LEAD}(.{0,70}?\\S)\\s+(${REL_DAY_WORD})(?![\\w'])\\s*(.*)$`, 'i');
+const REL_DOW_TRAILING = new RegExp(
+  `^\\s*${LEAD}(.{0,70}?\\S)\\s+(?:(this|next|upcoming|coming)\\s+)?(${DOW_BARE})(?!\\w)\\.?\\s*(.*)$`, 'i');
+
+// A mail header carries the date the message moved, not a date to keep. The
+// line above a quoted reply says the same thing in prose.
+const MAIL_HEADER_RE = /^\s*(?:>+\s*)?(?:from|sent|to|cc|bcc|reply-?to|received|sender|x-[\w-]+)\s*:/i;
+const QUOTE_HEADER_RE = /^\s*(?:>+\s*)?on\b.*\bwrote\s*:\s*$/i;
+const FORWARD_RE = /^\s*[-_]{2,}\s*(?:forwarded|original)\s+message\s*[-_]{2,}/i;
 
 // "every Tuesday", "weekly on Mondays", "Mondays and Wednesdays", "each weekday".
 const DOW_LIST = `${DOW_BARE}s?(?:\\s*(?:,|&|and|/|or)\\s*${DOW_BARE}s?)*`;
@@ -161,11 +173,10 @@ const DURATION_PAREN_RE = new RegExp(
 // "a 45-minute call" names its own length without stopping being a title.
 const DURATION_ADJ_RE = new RegExp(`\\b(\\d{1,3})[-–]\\s?${DUR_UNITS}\\b`, 'i');
 
-// A zone written as a plain offset rather than a name.
+// A zone written as a plain offset rather than a name. It has to say UTC or
+// GMT: written bare, "09:00-10:00" is a range, not nine o'clock ten hours
+// behind UTC. Normalisation turns an ISO suffix into this same shape.
 const UTC_OFFSET_RE = /\b(?:UTC|GMT)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b/i;
-// Written bare, an offset is only safe to read inside an ISO timestamp:
-// "09:00-10:00" is a range, not nine o'clock ten hours behind UTC.
-const ISO_OFFSET_RE = /T\d{1,2}:\d{2}(?::\d{2})?\s*([+-])(\d{2}):?(\d{2})\b/;
 
 // Prose that is announcing an event rather than recalling one. Only ever
 // trusted alongside a date and a real clock time.
@@ -185,9 +196,6 @@ const DATE_MASK_RES = [
   /\b\d{1,2}\.\d{1,2}\.\d{2,4}\b/g,
   // "(UTC-05:00)" is a label on the zone, not a time anyone is meeting at.
   /\(?\b(?:UTC|GMT)\s*[+-]\s*\d{1,2}(?::\d{2})?\)?/gi,
-  // Nor is the "+02:00" hung off the end of "2026-09-08T15:00+02:00". Only
-  // ever after the "T": a bare "-15:30" is the far end of a range.
-  /(?<=T\d{1,2}:\d{2}(?::\d{2})?)\s*[+-]\d{2}:?\d{2}\b/g,
   /\b(?:19|20)\d{2}\b/g
 ];
 
@@ -270,6 +278,10 @@ function normalizeText(raw) {
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201c\u201d]/g, '"')
     .replace(ZONE_REGION_RE, '')
+    // An ISO timestamp carries its zone as a suffix. Said out loud it is the
+    // same as "UTC+02:00", which everything downstream already reads.
+    .replace(/(T\d{1,2}:\d{2}(?::\d{2})?)\s*([+-])(\d{2}):?(\d{2})\b/g, '$1 UTC$2$3:$4')
+    .replace(/(T\d{1,2}:\d{2}(?::\d{2})?)Z\b/g, '$1 UTC')
     // "4 o'clock" is a bare hour wearing a flourish.
     .replace(/(\d{1,2})\s*o'?\s*clock\b/gi, '$1')
     // "3.30pm" and "3h30pm" are clock times. Only rewrite them when a meridiem
@@ -279,7 +291,7 @@ function normalizeText(raw) {
 
 /** The offset a fixed-offset zone spells out: "UTC+2", "(GMT-04:00)", "+05:30". */
 function readOffsetMinutes(text) {
-  const m = text.match(UTC_OFFSET_RE) || text.match(ISO_OFFSET_RE);
+  const m = text.match(UTC_OFFSET_RE);
   if (!m) return null;
   const hours = parseInt(m[2], 10);
   const minutes = m[3] ? parseInt(m[3], 10) : 0;
@@ -805,7 +817,9 @@ function matchDateLine(line, today, todayFields) {
   const relLoose = [
     [REL_DAY_GAP, fromRelDay],
     [REL_DOW_RANGE_GAP, fromRelDowRange],
-    [REL_DOW_GAP, fromRelDow]
+    // Without a separator, a bare weekday needs "this" or "next" in front of
+    // it. "Sunday brunch was lovely and ran to 3pm" is a weekend, not a plan.
+    [REL_DOW_GAP, m => (m[1] ? fromRelDow(m) : null)]
   ];
   for (const [re, make] of relLoose) {
     const m = line.match(re);
@@ -814,13 +828,26 @@ function matchDateLine(line, today, todayFields) {
   }
 
   // Last and least certain: the date buried mid-line. A note jotted down is
-  // short and unpunctuated ("dinner fri oct 9 7pm"); a full sentence that ends
-  // in a full stop is prose recounting a date, not an event being made.
-  const jotted = line.length <= 40 || !/[.!?]\s*$/.test(line);
+  // unpunctuated ("dinner fri oct 9 7pm"); a sentence that ends in a full stop
+  // is prose recounting a date, not an event being made. Prose that really is
+  // announcing something reaches here through matchProseSentence, which takes
+  // the full stop off first.
+  const jotted = !/[.!?]\s*$/.test(line);
   if (jotted) {
-    const m = line.match(DATE_LINE_TRAILING);
-    const hit = m && fromTrailing(m);
-    if (hit && hasStrongTime(hit.title)) return hit;
+    const trailing = [
+      [DATE_LINE_TRAILING, fromTrailing],
+      [REL_DAY_TRAILING, m =>
+        relative([shiftDays(todayFields, relDayOffset(m[2]))], `${m[1]} ${m[3] || ''}`)],
+      [REL_DOW_TRAILING, m => {
+        const delta = daysToWeekday(m[2], m[3], todayFields);
+        return delta === null ? null : relative([shiftDays(todayFields, delta)], `${m[1]} ${m[4] || ''}`);
+      }]
+    ];
+    for (const [re, make] of trailing) {
+      const m = line.match(re);
+      const hit = m && make(m);
+      if (hit && hasStrongTime(hit.title)) return hit;
+    }
   }
 
   const dateOnly = [
@@ -1016,6 +1043,7 @@ function matchRecurringLine(line, todayFields, docYear) {
     ambiguous: false,
     recurring: true,
     explicitEvery: Boolean(every),
+    bounded,
     unbounded: !bounded
   };
 }
@@ -1061,6 +1089,10 @@ export function parseSchedule(rawText, opts = {}) {
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
+    // Headers and quote markers are about the message, not about anything on a
+    // calendar, and their dates would read as events. Drop them outright: they
+    // have no place in an event's description either.
+    if (MAIL_HEADER_RE.test(trimmed) || QUOTE_HEADER_RE.test(trimmed) || FORWARD_RE.test(trimmed)) continue;
 
     const loc = trimmed.match(LOCATION_LINE_RE);
     if (loc && !locationHint) locationHint = clean(loc[1]);
@@ -1068,14 +1100,15 @@ export function parseSchedule(rawText, opts = {}) {
     const labelHit = trimmed.match(FIELD_LABEL_RE);
     const label = labelHit ? clean(labelHit[1]) : '';
 
-    // A repeat only outranks a plain date line when it says "every" outright,
-    // so "Sep 8: weekly team sync" stays the single event it looks like -- and
-    // never when that would trade dates the line states for a guess at how
-    // many times the thing runs.
+    // A repeat only outranks a plain date line when it says "every" outright
+    // or states its own bounds, so "Sep 8: weekly team sync" stays the single
+    // event it looks like -- and never when that would trade dates the line
+    // states for a guess at how many times the thing runs.
     const dated = matchDateLine(trimmed, today, todayFields);
     const repeat = matchRecurringLine(trimmed, todayFields, docYear);
     const preferRepeat = repeat && (!dated ||
-      (repeat.explicitEvery && !(repeat.unbounded && dated.dates.length > 1)));
+      ((repeat.explicitEvery || repeat.bounded) &&
+        !(repeat.unbounded && dated.dates.length > 1)));
     const hits = [];
     let unmatched = [];
     if (preferRepeat) hits.push(repeat);
@@ -1118,7 +1151,12 @@ export function parseSchedule(rawText, opts = {}) {
       // the tail of its own cue behind: "Your appointment is scheduled for".
       if (hit.prose) {
         if (!inline.length) continue;
-        cleanTitle = clean(cleanTitle.replace(TRAILING_CUE_RE, ''));
+        // What the sentence was about is what it says before the cue: "The
+        // interview | will be held on | ... in Room 4". When the cue opens the
+        // sentence there is nothing in front of it, so trim its tail instead.
+        const cue = cleanTitle.match(SCHEDULE_CUE_RE);
+        const head = cue ? clean(cleanTitle.slice(0, cue.index)) : '';
+        cleanTitle = head || clean(cleanTitle.replace(TRAILING_CUE_RE, ''));
       }
       // A line that is nothing but a date and a time ("Mon, Sep 8 - 6 PM")
       // leaves no title behind, so borrow the heading it sat under, or the
@@ -1129,14 +1167,19 @@ export function parseSchedule(rawText, opts = {}) {
       const fromLabel = TITLE_LABEL_RE.test(label)
         ? label.replace(/\b[a-z]/, c => c.toUpperCase())
         : '';
+      // On "Departs: Sep 12, 8:15 AM  Newark (EWR)" the leftover text says
+      // where, not what -- the heading above it is the name of the thing.
+      const role = START_LABEL_RE.test(label) ? 'start' : END_LABEL_RE.test(label) ? 'end' : null;
+      const asLocation = role && usable && headingAbove ? usable : '';
 
       entries.push({
         dates,
         explicitYear,
-        title: usable || headingAbove || fromLabel || 'Event',
+        title: (asLocation ? headingAbove : usable) || headingAbove || fromLabel || 'Event',
+        location: asLocation,
         inlineSpans: inline,
         durationMinutes: minutes,
-        role: START_LABEL_RE.test(label) ? 'start' : END_LABEL_RE.test(label) ? 'end' : null,
+        role,
         raw: trimmed
       });
     }
@@ -1192,7 +1235,7 @@ export function parseSchedule(rawText, opts = {}) {
           allDay: true,
           targetZone,
           sourceZone: null,
-          contextText, meetingUrl, locationHint,
+          contextText, meetingUrl, locationHint: entry.location || locationHint,
           sourceLine: entry.raw,
           role: entry.role
         }));
@@ -1216,7 +1259,7 @@ export function parseSchedule(rawText, opts = {}) {
           targetZone,
           sourceZone,
           sourceWall: { hour: slot.startHour, minute: slot.startMinute },
-          contextText, meetingUrl, locationHint,
+          contextText, meetingUrl, locationHint: entry.location || locationHint,
           sourceLine: entry.raw,
           role: entry.role
         }));
